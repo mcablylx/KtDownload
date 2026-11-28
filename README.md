@@ -180,7 +180,7 @@ MDM 使用 **GPL-3.0-or-later**，本项目使用 **AGPL-3.0**。两者理论上
 | --- | --- |
 | JDK | 21 或更高（构建插件要求 21） |
 | Gradle | 使用仓库内的 Gradle Wrapper（8.14.5） |
-| 操作系统 | Windows 10/11 x64、macOS 10.15+、Linux 桌面 |
+| 操作系统 | Windows 10/11 x64、macOS 10.15+；Linux 可自行编译（不提供安装包，见文末） |
 | 内存 | 建议 4 GB 以上，构建 JVM 参数 `-Xmx3072M` |
 | 网络 | 首次构建需访问 Google Maven / Maven Central；打包还需 libvlc、UPX 与 FFmpeg（可预置到 `~/.gradle/vlcSetup/` 离线使用；macOS 归档需仓库实际包含 `third-party/binaries/`，见下） |
 
@@ -396,3 +396,23 @@ KtDownload/
 | YunX-Desktop 网盘解析器 | AGPL-3.0 | 源码编译进本程序，完整来源见 `third-party/yunx-desktop/SOURCE.txt` |
 
 更详细的版本、许可、来源与合规说明见 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md)。应用内也可在“设置 → 开源许可与署名”查看相同信息。
+
+---
+
+## 关于 Linux 版本
+
+**本项目不提供 Linux 安装包。**
+
+源码可以在 Linux 上正常编译并打出安装包 —— `nativeDistributions` 里保留了 `TargetFormat.Deb`：
+
+```bash
+./gradlew :composeApp:packageReleaseDeb
+```
+
+产物位于 `composeApp/build/compose/binaries/main-release/deb/`。但这只是**构建能力**：官方 Release 不会发布任何 Linux 构建产物，只提供 Windows（`exe` / `msi`）与 macOS（`dmg` / `pkg`）。
+
+自行编译 Linux 包时请注意：
+
+- 由编译者自行承担支持责任，本项目不对 Linux 平台的运行行为、桌面集成（托盘、文件对话框、libvlc / JCEF 原生库）与后续更新做任何承诺
+- 各发行版的系统库差异较大（libvlc、GTK、字体等），不在本项目控制范围内
+- 相关问题可以提交 Issue，但不保证修复
