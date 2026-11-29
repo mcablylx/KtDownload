@@ -703,11 +703,19 @@ class DownloadEngine(
             // 空间预检放在「决定单线程还是多线程」之前：两条路径写的是同一块磁盘，
             // 而稀疏预扩展会立刻按最终长度占位，所以越早拦住越划算。
             // restart 时旧临时文件马上会被删掉，不能拿它的长度抵扣。
+            //
+            // 续传抵扣必须用段表算出的**真实**已落盘字节（P1-02）：`.part` 已被
+            // SparseFileSupport 预扩展到 totalSize，`existingBytes()` 读到的逻辑长度
+            // 恒等于总长，会让 needed=0 直接放行 —— 大文件续传 + 磁盘将满时完全失效。
             val targetFile = current.savePath.toFile()
             val spaceIssue = DiskSpaceGuard.check(
                 target = targetFile,
                 totalSize = totalSize,
-                alreadyOnDisk = if (restart) 0L else DiskSpaceGuard.existingBytes(targetFile),
+                alreadyOnDisk = if (restart) {
+                    0L
+                } else {
+                    DiskSpaceGuard.resumableBytes(targetFile, totalSize, current.fingerprint)
+                },
             )
             if (spaceIssue != null) {
                 AppLogger.warn("DownloadEngine", "拒绝开始下载：$spaceIssue（${task.fileName}）")
@@ -1695,12 +1703,20 @@ class DownloadEngine(
         val lastPersistAt = AtomicLong(0L)
 
         suspend fun persistSnapshot() {
-            // 先把脏页刷出去，再写快照：快照里的游标必须对应「确实在盘上」的字节。
-            // 顺序反过来，掉电后续传会从空洞中间接着写，交付一份长度正确、内容错位的文件
-            // （追加写模型有 part.length() 兜底，单文件偏移写没有这个信号，只能靠这道顺序）。
-            // force 与 write 共用单写线程：同一句柄上两种落盘节奏串行，不会互相插队。
-            withContext(diskDispatcher) { runCatching { channel.force(false) } }
-            store.save(table)
+            // force、冻结游标、写快照必须在**同一个串行域**里完成。
+            //
+            // 此前 force 在 diskDispatcher 内、store.save 在域外：force 返回后、快照读取
+            // 游标前，另一个 worker 完全可能完成一次写入并把游标推进 —— 快照就记下了
+            // 「还在 page cache、并未真正落盘」的字节。掉电/强杀后续传会从那个位置接写，
+            // 交付一份长度正确、内容错位的文件且不报错（追加写模型有 part.length() 兜底，
+            // 单文件偏移写没有这个信号）。
+            //
+            // 写入的游标推进也放在 diskDispatcher 内（见 transferSegment），所以同一域内
+            // 的 force → save 之间不会有写入插队，快照游标严格对应已落盘字节。
+            withContext(diskDispatcher) {
+                runCatching { channel.force(false) }
+                store.save(table)
+            }
         }
 
         suspend fun persistIfDue() {
@@ -2018,9 +2034,15 @@ class DownloadEngine(
                         // 统一提交到单写线程（F 项）：盘慢时排队只发生在写这一侧，
                         // 别的连接还能继续读网络，不会「一条在 flush、八条全断速」。
                         val at = segment.cursor
-                        val w = withContext(diskDispatcher) { channel.write(buffer, at) }
+                        // 游标推进必须在写盘 lambda 内、与 write 同一个串行域：
+                        // 周期快照的 force+save 也在该域，域内不存在「写完但游标没推进」
+                        // 或「游标推进了但字节没落盘」的中间态（P1-01）。
+                        val w = withContext(diskDispatcher) {
+                            val n = channel.write(buffer, at)
+                            if (n > 0) segment.cursor += n
+                            n
+                        }
                         if (w <= 0) throw IllegalStateException("写入磁盘失败")
-                        segment.cursor += w
                         table.addBytes(w.toLong())
                         written += w
                     }

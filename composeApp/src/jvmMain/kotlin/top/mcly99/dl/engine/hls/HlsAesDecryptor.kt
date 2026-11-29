@@ -67,9 +67,16 @@ internal object HlsAesDecryptor {
         }
     }
 
-    /** 分片序列号 → 16 字节大端 IV */
+    /**
+     * 分片序列号 → 16 字节大端 IV（RFC 8216 §5.2）。
+     *
+     * 未声明 `IV=` 时，media sequence 必须作为 **128 位大端整数** 放在 IV 的
+     * 最后 4 字节（第 12–15 字节），前 12 字节全为 0。此前写的是 long + int，
+     * sequence 落在第 8–11 字节，等于整体左移了 32 位。CBC 只有首块用 IV，
+     * 填充校验仍通过，所以错误不会报错 —— 只会让每个加密分片的首个 16 字节静默乱码。
+     */
     fun ivFromSequence(sequence: Int): ByteArray =
-        ByteBuffer.allocate(BLOCK_BYTES).putLong(0L).putInt(sequence).array()
+        ByteBuffer.allocate(BLOCK_BYTES).putLong(0L).putInt(0).putInt(sequence).array()
 
     private const val KEY_BYTES = 16
     private const val BLOCK_BYTES = 16

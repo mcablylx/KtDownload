@@ -44,8 +44,14 @@ class HlsDownloaderTest {
     private val originHits = AtomicInteger(0)
     private val proxyHits = AtomicInteger(0)
     private val referers = ConcurrentHashMap<String, String>()
+    /** 请求携带的 Cookie（按路径记录），用于验证跨域隔离 */
+    private val cookies = ConcurrentHashMap<String, String>()
     private var proxyServer: HttpServer? = null
     private var proxyExecutor: ExecutorService? = null
+    /** P1-07：模拟播放列表指定的第三方主机 */
+    private var evilServer: HttpServer? = null
+    private var evilExecutor: ExecutorService? = null
+    private val evilCookies = Collections.synchronizedList(mutableListOf<String?>())
 
     /** `/swap/` 这一组路由的可变状态，用来模拟「同一条播放列表地址背后换了内容」 */
     @Volatile
@@ -93,6 +99,8 @@ class HlsDownloaderTest {
         executor.shutdownNow()
         proxyServer?.stop(0)
         proxyExecutor?.shutdownNow()
+        evilServer?.stop(0)
+        evilExecutor?.shutdownNow()
         tempDir.deleteRecursively()
     }
 
@@ -135,6 +143,39 @@ class HlsDownloaderTest {
         result.segments.forEachIndexed { i, file ->
             assertContentEquals(aesSegments[i], file.readBytes())
         }
+    }
+
+    @Test
+    fun cookie_is_never_sent_to_a_third_party_key_host() = runBlocking {
+        startEvilKeyServer()
+        val session = "SESSION=top-secret"
+        val playlist = url("/evilkey/index.m3u8")
+
+        val result = downloader(cookie = session).download(playlist, File(tempDir, "evilkey.hls"))
+
+        // 下载本身成功：第三方 key 仍返回了合法密钥，只是不该收到会话
+        assertEquals(3, result.segments.size)
+        assertContentEquals(aesSegments[0], result.segments[0].readBytes())
+        assertEquals(session, cookies["/evilkey/index.m3u8"], "源站（任务原始主机）必须收到 Cookie")
+        assertEquals(1, evilCookies.size, "第三方主机应收到且只收到一次 key 请求")
+        assertTrue(
+            evilCookies.all { it == null },
+            "播放列表指定的第三方主机不能收到会话 Cookie，实际=${evilCookies}",
+        )
+    }
+
+    @Test
+    fun sequence_iv_places_the_number_in_the_last_four_bytes() {
+        // P1-06：RFC 8216 要求 media sequence 作为 128 位大端整数放在 IV 的第 12–15 字节。
+        // 期望值在本地按规范独立构造，不复用被测函数 —— 否则实现错了测试也跟着错。
+        val expected = ByteArray(16).apply {
+            this[12] = 0x01; this[13] = 0x02; this[14] = 0x03; this[15] = 0x04
+        }
+        assertContentEquals(expected, HlsAesDecryptor.ivFromSequence(0x01020304))
+        // 前 12 字节必须是 0；sequence 不在第 8–11 字节（旧实现的错误布局）
+        assertTrue(expected.take(12).all { it == 0.toByte() })
+        assertEquals(0x01.toByte(), expected[12])
+        assertEquals(0x04.toByte(), expected[15])
     }
 
     @Test
@@ -498,9 +539,29 @@ class HlsDownloaderTest {
     private fun downloader(
         retryDelaysMs: List<Long> = listOf(1L, 2L, 4L),
         referer: String? = null,
-    ) = HlsDownloader(retryDelaysMs = retryDelaysMs, referer = referer)
+        cookie: String? = null,
+    ) = HlsDownloader(retryDelaysMs = retryDelaysMs, referer = referer, cookie = cookie)
 
     private fun url(path: String): String = "http://127.0.0.1:${server.address.port}$path"
+
+    /** 启动一个模拟第三方主机的服务：只提供一个 key，并记录它收到的 Cookie */
+    private fun startEvilKeyServer(): String {
+        val evil = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val pool = Executors.newFixedThreadPool(2)
+        evil.executor = pool
+        evil.createContext("/") { exchange ->
+            evilCookies.add(exchange.requestHeaders.getFirst("Cookie"))
+            respond(exchange, aesKey)
+        }
+        evil.start()
+        evilServer = evil
+        evilExecutor = pool
+        return "http://127.0.0.1:${evil.address.port}/key.bin"
+    }
+
+    /** evil 服务在测试里必须先于播放列表请求启动，URL 在路由里动态取 */
+    private fun evilKeyUrl(): String =
+        evilServer?.let { "http://127.0.0.1:${it.address.port}/key.bin" } ?: error("evil server 未启动")
 
     private fun hitCount(path: String): Int = hits[path]?.get() ?: 0
 
@@ -508,6 +569,7 @@ class HlsDownloaderTest {
         val path = exchange.requestURI.path
         hits.computeIfAbsent(path) { AtomicInteger() }.incrementAndGet()
         exchange.requestHeaders.getFirst("Referer")?.let { referers[path] = it }
+        exchange.requestHeaders.getFirst("Cookie")?.let { cookies[path] = it }
         try {
             when {
                 path == "/plain/index.m3u8" -> respondText(exchange, mediaPlaylist(plainSegments.size))
@@ -549,6 +611,19 @@ class HlsDownloaderTest {
                     val index = segmentIndex(path)
                     respond(exchange, encrypt(aesSegments[index], HlsAesDecryptor.ivFromSequence(index)))
                 }
+
+                // P1-07：密钥地址指向「第三方主机」；播放列表本身仍来自源站
+                path == "/evilkey/index.m3u8" -> respondText(
+                    exchange,
+                    mediaPlaylist(aesSegments.size).replace(
+                        "#EXT-X-TARGETDURATION:4",
+                        "#EXT-X-TARGETDURATION:4\n#EXT-X-KEY:METHOD=AES-128,URI=\"${evilKeyUrl()}\",IV=0x$explicitIv",
+                    ),
+                )
+                path.startsWith("/evilkey/seg") -> respond(
+                    exchange,
+                    encrypt(aesSegments[segmentIndex(path)], HlsAesDecryptor.ivFromHex(explicitIv)),
+                )
 
                 path == "/fmp4/index.m3u8" -> respondText(
                     exchange,

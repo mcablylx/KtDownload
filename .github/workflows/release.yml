@@ -66,15 +66,16 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          # 目标格式是按平台生效的（Windows: exe/msi，macOS: dmg/pkg，Linux: deb）。
-          # 目录不存在说明该平台没产出安装包，这本身不该让 job 红 —— 给出明确警告即可，
-          # 否则一个平台的打包配置遗漏会连带整个 release 都建不出来。
+          # 只收集官方分发的格式：Windows exe/msi、macOS dmg/pkg。
+          # Linux 的 TargetFormat.Deb 保留在构建脚本里（自编译能力，见 README 文末
+          # 「关于 Linux 版本」），但本项目不提供 Linux 安装包 —— 不收集、不上传。
+          # 目录不存在说明该平台没产出可分发安装包，给警告即可，不让 job 红。
           if [ -d composeApp/build/compose/binaries/main-release ]; then
             find composeApp/build/compose/binaries/main-release -type f \
-              \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.pkg' \
-                 -o -name '*.deb' -o -name '*.rpm' \) -exec cp -n {} dist/ \;
+              \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.pkg' \) \
+              -exec cp -n {} dist/ \;
           else
-            echo "::warning::composeApp/build/compose/binaries/main-release 不存在，本平台未产出安装包"
+            echo "::warning::composeApp/build/compose/binaries/main-release 不存在，本平台无可分发安装包"
           fi
           ls -lh dist
 
@@ -101,6 +102,19 @@ jobs:
 
       - name: List release assets
         run: ls -lh dist
+
+      - name: Assert no Linux installers are published
+        shell: bash
+        run: |
+          # 硬门禁：即使将来有人把 .deb/.rpm 加回 Collect 步骤，这里也会让 publish 失败，
+          # 不会把 Linux 安装包混进官方 Release（与「不提供 Linux 版本」的硬约束冲突）。
+          if compgen -G "dist/*.deb" > /dev/null || compgen -G "dist/*.rpm" > /dev/null; then
+            echo "::error::本项目不提供 Linux 安装包，dist/ 中不应出现 .deb/.rpm"
+            ls -lh dist
+            exit 1
+          fi
+          echo "已确认 dist/ 无 .deb/.rpm，符合不提供 Linux 版本的约定"
+          ls -lh dist
 
       - name: Create draft release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2

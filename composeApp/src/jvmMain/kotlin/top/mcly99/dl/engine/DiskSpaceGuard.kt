@@ -96,9 +96,42 @@ internal object DiskSpaceGuard {
             "（预留 ${formatBytes(HEADROOM_BYTES)} 余量）"
     }
 
-    /** 本地可复用的字节数：就是临时文件的长度；没有临时文件时为 0 */
+    /**
+     * 本地可复用的字节数：临时文件的长度；没有临时文件时为 0。
+     *
+     * **仅用于展示/无段表的旧判断，不要拿去做续传的空间抵扣**：多线程路径在第一次
+     * 下载时就用 [SparseFileSupport.prepare] 把 `.part` 预扩展到最终长度，续传时
+     * `length() == totalSize`，直接抵扣会让 `needed = 0`，预检在最需要它的场景被绕过。
+     * 续传请用 [resumableBytes]。
+     */
     fun existingBytes(target: File): Long =
         runCatching { partialDownloadFile(target).length() }.getOrDefault(0L)
+
+    /**
+     * 续传时真正可复用的字节数（P1-02）。
+     *
+     * 按可靠性排序：
+     * 1. **可信段表快照**：`totalSize − 未完成段的 remaining 之和`，即真实已落盘字节 ——
+     *    多线程续传的唯一可信来源；
+     * 2. **成品文件长度**：单线程续传直接往目标文件追加写，长度就是真实进度；
+     * 3. 都没有 → 0（整份重下，按完整大小要求空间）。
+     *
+     * `.part` 存在但段表不可信时**不能**退回它的长度：那是预扩展出来的逻辑长度，
+     * 不代表真实写入；此时多线程会丢弃重下，可复用字节就是 0。
+     */
+    fun resumableBytes(target: File, totalSize: Long, fingerprint: ContentFingerprint): Long {
+        if (totalSize <= 0L) return 0L
+        val segments = runCatching {
+            SegmentPlanStore(segmentPlanFile(target)).load(totalSize, fingerprint)
+        }.getOrNull()
+        if (segments != null) {
+            val remaining = segments.sumOf { it.remaining }
+            return (totalSize - remaining).coerceIn(0L, totalSize)
+        }
+        return runCatching {
+            if (target.isFile) target.length().coerceAtMost(totalSize) else 0L
+        }.getOrDefault(0L)
+    }
 
     private fun isFat32(fsType: String): Boolean =
         fsType.equals("fat32", ignoreCase = true) ||

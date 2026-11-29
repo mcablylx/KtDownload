@@ -156,4 +156,61 @@ class DiskSpaceGuardTest {
     fun existing_bytes_is_zero_without_a_partial_file() {
         assertEquals(0L, DiskSpaceGuard.existingBytes(File(tempDir, "nothing.bin")))
     }
+
+    @Test
+    fun resumable_bytes_uses_the_segment_plan_not_the_sparse_part_length() {
+        // P1-02：多线程续传时 .part 被预扩展到完整长度，拿它的 length() 抵扣
+        // 会让 needed=0、预检形同虚设。可信段表才是真实进度的来源。
+        val target = File(tempDir, "movie.bin")
+        val fingerprint = ContentFingerprint(etag = "\"v1\"")
+        val store = SegmentPlanStore(segmentPlanFile(target))
+        val table = SegmentTable(
+            100L * mib,
+            fingerprint,
+            buildSegments(100L * mib, 4),
+            resumed = false,
+        )
+        val first = table.claim(0, -1L)!!
+        first.cursor = first.start + 10L * mib // 第一段已下 10 MiB（尚未下完，仍留在表里）
+        store.save(table)
+
+        // 模拟 SparseFileSupport.prepare 之后的稀疏预扩展
+        java.io.RandomAccessFile(partialDownloadFile(target), "rw").use { it.setLength(100L * mib) }
+
+        assertEquals(100L * mib, DiskSpaceGuard.existingBytes(target), "预扩展后的逻辑长度等于总长")
+        assertEquals(
+            10L * mib,
+            DiskSpaceGuard.resumableBytes(target, 100L * mib, fingerprint),
+            "续传抵扣应取段表里的真实已落盘字节",
+        )
+
+        // 由此推导的 needed 也必须是「剩余 90 MiB」，而不是 0
+        assertNotNull(
+            DiskSpaceGuard.evaluate(
+                totalSize = 100L * mib,
+                alreadyOnDisk = DiskSpaceGuard.resumableBytes(target, 100L * mib, fingerprint),
+                usable = 20L * mib,
+                fsType = "ntfs",
+            ),
+            "只剩 20 MiB 却还要写 90 MiB，必须拦住",
+        )
+    }
+
+    @Test
+    fun resumable_bytes_falls_back_to_the_target_file_for_single_thread_resume() {
+        // 单线程续传直接写目标文件，没有 .segments 快照，长度即真实进度
+        val target = File(tempDir, "single.bin")
+        target.writeBytes(ByteArray(3 * 1024))
+
+        assertEquals(3L * 1024, DiskSpaceGuard.resumableBytes(target, 100L * mib, ContentFingerprint.UNKNOWN))
+    }
+
+    @Test
+    fun resumable_bytes_ignores_a_sparse_part_without_a_trustworthy_plan() {
+        // 有 .part 但段表快照不可信：多线程会整份重下，不能拿预扩展长度抵扣
+        val target = File(tempDir, "stale.bin")
+        java.io.RandomAccessFile(partialDownloadFile(target), "rw").use { it.setLength(100L * mib) }
+
+        assertEquals(0L, DiskSpaceGuard.resumableBytes(target, 100L * mib, ContentFingerprint.UNKNOWN))
+    }
 }

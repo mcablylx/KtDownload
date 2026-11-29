@@ -66,6 +66,31 @@ class BuildInfraContractTest {
     }
 
     @Test
+    fun release_workflow_never_publishes_linux_installers() {
+        // P1-08：项目不提供 Linux 版本。构建脚本保留 TargetFormat.Deb（自编译能力），
+        // 但官方 Release 不得收集/上传 .deb/.rpm —— 这条一旦回退，下次打 tag 就会
+        // 悄悄把 Linux 包混进发布资产（v1.0.5 上就曾挂过一个 328 MB 的 deb）。
+        val text = repoFile(".github/workflows/release.yml").readText()
+        assertFalse(
+            text.contains("-name '*.deb'") || text.contains("-name '*.rpm'"),
+            "Collect installers 不能收集 .deb/.rpm，官方不提供 Linux 安装包",
+        )
+        assertTrue(
+            text.contains("Assert no Linux installers are published"),
+            "publish 前必须有 .deb/.rpm 硬门禁，防止将来又被加回收集步骤",
+        )
+        assertTrue(text.contains("exit 1"), "发现 Linux 安装包时必须让 publish job 失败")
+        assertTrue(
+            repoFile("README.md").readText().contains("本项目不提供 Linux 安装包"),
+            "README 必须继续声明不提供 Linux 版本",
+        )
+        assertTrue(
+            repoFile("composeApp/build.gradle.kts").readText().contains("TargetFormat.Deb"),
+            "TargetFormat.Deb 要保留：Linux 仍应能自行编译出安装包",
+        )
+    }
+
+    @Test
     fun smoke_cases_are_excluded_from_jvmTest_and_opt_in_for_integrationTest() {
         val build = repoFile("composeApp/build.gradle.kts").readText()
         assertTrue(build.contains("val integrationTestPatterns"), "缺少共用清单常量")
@@ -119,6 +144,31 @@ class BuildInfraContractTest {
         assertTrue(build.contains("getOrElse(\"-\")"), "默认必须仍是 ad-hoc 签名，行为不变")
         assertTrue(build.contains("\"--options\", \"runtime\", \"--timestamp\""),
             "真实 Developer ID 签名需要 hardened runtime + 时间戳")
+    }
+
+    @Test
+    fun snapshot_force_and_save_share_one_serial_domain() {
+        // P1-01：掉电续传的静默损坏来自「force 在 diskDispatcher 内、save 在域外」——
+        // 两者之间另一个 worker 可能推进游标，快照就领先于真正落盘的字节。
+        // 这类时序无法在 JVM 单测里可靠复现，用源码契约锁住结构性不变量：
+        // force、save 必须在同一个 withContext(diskDispatcher) 块里，游标推进必须在写盘 lambda 内。
+        val engine = repoFile("composeApp/src/jvmMain/kotlin/top/mcly99/dl/engine/DownloadEngine.kt").readText()
+        val start = engine.indexOf("suspend fun persistSnapshot()")
+        assertTrue(start >= 0, "缺少 persistSnapshot")
+        val body = engine.substring(start, start + 1400)
+        val forceAt = body.indexOf("channel.force(false)")
+        val saveAt = body.indexOf("store.save(table)")
+        assertTrue(forceAt >= 0 && saveAt >= 0, "快照必须既 force 又 save")
+        val blockStart = body.indexOf("withContext(diskDispatcher)")
+        assertTrue(blockStart in 0..forceAt && blockStart < saveAt,
+            "force 与 save 必须同在 withContext(diskDispatcher) 块内")
+
+        val writeMark = "val n = channel.write(buffer, at)"
+        val writeAt = engine.indexOf(writeMark)
+        assertTrue(writeAt >= 0, "写盘 lambda 未找到")
+        val advanceAt = engine.indexOf("if (n > 0) segment.cursor += n", writeAt)
+        assertTrue(advanceAt >= 0 && advanceAt - writeAt < 250,
+            "游标推进必须在写盘 lambda 内、紧跟 channel.write")
     }
 
     @Test
