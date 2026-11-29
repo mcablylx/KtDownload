@@ -49,6 +49,18 @@ class SensitiveTextRedactorTest {
     }
 
     @Test
+    fun account_identifiers_are_redacted_and_redaction_stays_idempotent() {
+        // P1-05：手机号 / 账号名不得随诊断日志与异常文本分发
+        val once = SensitiveTextRedactor.redact(
+            """{"phoneNumber":"13800138000","userName":"alice","passport":"P-1","mobile":"139"}""",
+        )
+        listOf("13800138000", "alice", "P-1", "139").forEach {
+            assertFalse(once.contains(it), "账号标识必须脱敏: $it")
+        }
+        assertEquals(once, SensitiveTextRedactor.redact(once))
+    }
+
+    @Test
     fun normal_json_is_left_alone() {
         val input = """{"name":"movie.mp4","size":123,"isdir":0}"""
         assertEquals(input, SensitiveTextRedactor.redact(input))

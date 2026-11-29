@@ -99,7 +99,7 @@ class DiagnosticBundleTest {
                 "[INFO] plain line",
                 "[INFO] {\"accessToken\":\"AT-SECRET-1\",\"fileName\":\"a.mp4\"}",
                 "[INFO] GET https://pan.example.com/api?token=URLSECRET&t=1",
-                "[INFO] password=hunter2&user=alice",
+                "[INFO] password=hunter2&username=alice",
             ).joinToString("\r\n"),
         )
         Files.writeString(logDir.resolve("jcef.log"), "[JCEF] captchaToken=CT-SECRET-2\n")
@@ -131,6 +131,7 @@ class DiagnosticBundleTest {
             assertFalse(app.contains("AT-SECRET-1"))
             assertFalse(app.contains("URLSECRET"))
             assertFalse(app.contains("hunter2"))
+            assertFalse(app.contains("alice"), "P1-05：导出时也要把账号名脱敏")
             assertTrue(app.contains("accessToken\":\"***"), app)
             assertTrue(app.contains("?<redacted>"), app)
 

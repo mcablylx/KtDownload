@@ -23,8 +23,12 @@ class DiagnosticRedactionTest {
         assertFalse(out.contains("hunter2"))
         assertFalse(out.contains("abc"))
         assertFalse(out.contains("xyz"))
-        // 普通字段保留原值
-        assertEquals("""{"username":"alice","password":"***","access_token":"***","refresh_token":"***"}""", out)
+        // P1-05：username 也是个人标识，不能随诊断包明文分发
+        assertFalse(out.contains("alice"))
+        assertEquals(
+            """{"username":"***","password":"***","access_token":"***","refresh_token":"***"}""",
+            out,
+        )
     }
 
     @Test
@@ -40,6 +44,22 @@ class DiagnosticRedactionTest {
     fun non_sensitive_fields_untouched() {
         val input = """{"name":"movie.mp4","size":123,"isdir":0}"""
         assertEquals(input, interceptor.redactSensitiveBody(input))
+    }
+
+    @Test
+    fun phone_passport_and_account_fields_are_redacted() {
+        // P1-05：三个真实登录字段形态——GuangYa phone_number / Pan123 passport / Xunlei mobile
+        val json = interceptor.redactSensitiveBody(
+            """{"phone_number":"13800138000","passport":"alice@example.com",""" +
+                """"mobile":"13900139000","accountName":"alice"}""",
+        )
+        listOf("13800138000", "alice@example.com", "13900139000", "alice").forEach {
+            assertFalse(json.contains(it), "账号标识必须脱敏: $it")
+        }
+        assertTrue(json.contains("phone_number\":\"***\""))
+
+        val form = interceptor.redactSensitiveBody("phone=13800138000&mobile=139&accountId=acc-1&file=x.mp4")
+        assertEquals("phone=***&mobile=***&accountId=***&file=x.mp4", form)
     }
 
     @Test

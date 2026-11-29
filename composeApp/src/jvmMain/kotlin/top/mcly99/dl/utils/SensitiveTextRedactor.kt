@@ -21,10 +21,15 @@ object SensitiveTextRedactor {
      * authorization / cookie / session / sign 等词根就视为敏感，不区分大小写。
      * 这样才能覆盖 `access_token`、`accessToken`、`captcha_token`、`captchaToken`、
      * `client_secret`、`refreshToken` 等多种写法，而不是 1.0.3 的精确枚举。
+     *
+     * P1-05：账号标识同样属于个人敏感信息——登录请求体里的 `phone_number` /
+     * `passport` / `mobile` / `username` / `account`（含 camelCase 变体）此前原样进
+     * 诊断日志与异常文本，随诊断包分发。这里统一纳入词表，落盘与导出两道都生效。
      */
     private const val SECRET_KEY =
         "[A-Za-z0-9_.\\-]*(?:password|passwd|pwd|passcode|token|secret|credential|" +
-            "authorization|cookie|session|sekey|bdstoken|stoken|api_?key|sign)[A-Za-z0-9_.\\-]*"
+            "authorization|cookie|session|sekey|bdstoken|stoken|api_?key|sign|" +
+            "phone|mobile|passport|username|account)[A-Za-z0-9_.\\-]*"
 
     /** JSON 形态："password":"xxx" / "accessToken":123 */
     private val JSON_SECRET = Regex(

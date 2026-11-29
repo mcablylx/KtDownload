@@ -14,6 +14,7 @@ import top.mcly99.dl.data.network.model.QuotaInfo
 import top.mcly99.dl.data.network.model.ShareFile
 import top.mcly99.dl.data.network.model.ShareInfo
 import top.mcly99.dl.data.network.model.ShareToken
+import top.mcly99.dl.utils.AppLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -331,11 +332,43 @@ class UCApi(
     }
 
     /**
+     * P1-03：登录态取链遇到鉴权失败（401/403/31001）时，剥离过期的 `__puus` 请求
+     * `/config` 让服务端重新下发，用合并后的 Cookie 重试**一次**。
+     *
+     * 此前 `refreshSession()` / `cookieSink` 只有定义、全仓库无调用点：登录超过
+     * __puus 的约 3 小时有效期后取链持续失败，只能重新登录。这里把自愈收敛到
+     * 取链入口，且只做一次，避免服务端持续拒绝时打循环；刷新出的 Cookie 由
+     * [refreshSession] 经 [cookieSink] 回写账号池（CloudDriveService 接线）。
+     */
+    private suspend fun <T> withSessionRecovery(cookie: String, block: suspend (String) -> T): T =
+        try {
+            block(cookie)
+        } catch (e: UCApiException) {
+            if (e.code !in SESSION_AUTH_CODES || !cookie.contains("__puus=")) throw e
+            val refreshed = refreshSession(cookie)
+            if (refreshed.isNullOrBlank() || refreshed == cookie) throw e
+            AppLogger.info("UCApi", "取链鉴权失败，已刷新 __puus 会话并重试一次")
+            block(refreshed)
+        }
+
+    private val SESSION_AUTH_CODES = setOf(401, 403, 31001)
+
+    /**
      * UC 官方下载流程（抓包）：不需要先转存！
      * POST file/download?entry=ft&fr=pc&pr=UCBrowser
      * body: {"fids":[分享fid],"pwd_id":短码,"stoken":token接口返回,"fids_token":[分享fid_token]}
      */
     suspend fun getShareDownloadLink(
+        fid: String,
+        fidToken: String,
+        stoken: String,
+        pwdId: String,
+        cookie: String
+    ): DownloadLink? = withSessionRecovery(cookie) { effectiveCookie ->
+        getShareDownloadLinkOnce(fid, fidToken, stoken, pwdId, effectiveCookie)
+    }
+
+    private suspend fun getShareDownloadLinkOnce(
         fid: String,
         fidToken: String,
         stoken: String,
@@ -351,13 +384,15 @@ class UCApi(
         val request = postJson(UCConstants.DOWNLOAD_URL, cookie, body)
         val response = client.newCall(request).execute()
         val bodyStr = response.use {
+            mergeCookieFromResponse(request, it)
             it.body?.string() ?: throw UCApiException("获取下载链接失败：响应为空")
         }
         val json = runCatching { JSONObject(bodyStr) }.getOrElse {
             throw UCApiException("响应解析失败")
         }
         if (json.optInt("status") != 200) {
-            throw UCApiException(json.optString("message").ifBlank { "获取下载链接失败" })
+            val code = json.optInt("code").takeIf { it != 0 } ?: json.optInt("status")
+            throw UCApiException(json.optString("message").ifBlank { "获取下载链接失败" }, code)
         }
         val item = json.optJSONArray("data")?.optJSONObject(0)
             ?: throw UCApiException("未返回下载链接")
@@ -445,35 +480,41 @@ class UCApi(
             .post(body.toRequestBody(jsonMediaType))
             .build()
 
-suspend fun getDownloadLink(fid: String, cookie: String): DownloadLink? = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("fids", JSONArray().put(fid)).toString()
-        val request = postJson(UCConstants.DOWNLOAD_URL, cookie, body)
-        val response = client.newCall(request).execute()
-        val bodyStr = response.use {
-            it.body?.string() ?: throw UCApiException("获取下载链接失败：响应为空")
-        }
-        val json = runCatching { JSONObject(bodyStr) }.getOrElse {
-            throw UCApiException("响应解析失败")
-        }
-        if (!response.isSuccessful) {
-            throw UCApiException("获取下载链接失败（HTTP ${response.code}）", response.code)
-        }
-        if (json.hasBusinessError()) {
-            throw UCApiException(
-                json.optString("message").ifBlank { "获取下载链接失败" },
-                json.optInt("code")
+    /** 网盘文件取直链（P1-03：鉴权失败时自愈一次） */
+    suspend fun getDownloadLink(fid: String, cookie: String): DownloadLink? =
+        withSessionRecovery(cookie) { effectiveCookie -> getDownloadLinkOnce(fid, effectiveCookie) }
+
+    private suspend fun getDownloadLinkOnce(fid: String, cookie: String): DownloadLink? =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject().put("fids", JSONArray().put(fid)).toString()
+            val request = postJson(UCConstants.DOWNLOAD_URL, cookie, body)
+            val response = client.newCall(request).execute()
+            val bodyStr = response.use {
+                mergeCookieFromResponse(request, it)
+                it.body?.string() ?: throw UCApiException("获取下载链接失败：响应为空")
+            }
+            val json = runCatching { JSONObject(bodyStr) }.getOrElse {
+                throw UCApiException("响应解析失败")
+            }
+            if (!response.isSuccessful) {
+                throw UCApiException("获取下载链接失败（HTTP ${response.code}）", response.code)
+            }
+            if (json.hasBusinessError()) {
+                throw UCApiException(
+                    json.optString("message").ifBlank { "获取下载链接失败" },
+                    json.optInt("code")
+                )
+            }
+            val array = json.optJSONArray("data") ?: throw UCApiException("响应缺少 data")
+            if (array.length() == 0) throw UCApiException("未返回下载链接")
+            val item = array.optJSONObject(0) ?: throw UCApiException("未返回下载链接")
+            DownloadLink(
+                fid = item.optString("fid"),
+                filename = item.optString("file_name").ifEmpty { item.optString("filename") },
+                downloadUrl = item.optString("download_url"),
+                size = item.optLong("size")
             )
         }
-        val array = json.optJSONArray("data") ?: throw UCApiException("响应缺少 data")
-        if (array.length() == 0) throw UCApiException("未返回下载链接")
-        val item = array.optJSONObject(0) ?: throw UCApiException("未返回下载链接")
-        DownloadLink(
-            fid = item.optString("fid"),
-            filename = item.optString("file_name").ifEmpty { item.optString("filename") },
-            downloadUrl = item.optString("download_url"),
-            size = item.optLong("size")
-        )
-    }
 
     // ---------- 云盘文件管理（UC 网盘功能） ----------
 
@@ -634,11 +675,22 @@ suspend fun getDownloadLink(fid: String, cookie: String): DownloadLink? = withCo
             val primary = playProject(UCConstants.PLAY_URL, fid, cookie)
             when (primary) {
                 is UcProbeOutcome.Success -> primary
-                is UcProbeOutcome.Unavailable -> primary
+                is UcProbeOutcome.Unavailable -> {
+                    // P1-03：视频原画探测同样吃 __puus，鉴权类失败也做一次自愈重试
+                    if (!primary.isSessionAuthFailure() || !cookie.contains("__puus=")) return@withContext primary
+                    val refreshed = refreshSession(cookie)
+                    if (refreshed.isNullOrBlank() || refreshed == cookie) return@withContext primary
+                    AppLogger.info("UCApi", "原画探测鉴权失败，已刷新 __puus 会话并重试一次")
+                    val retry = playProject(UCConstants.PLAY_URL, fid, refreshed)
+                    if (retry is UcProbeOutcome.Success) retry else primary
+                }
                 UcProbeOutcome.Unsupported ->
                     playProject("${UCConstants.API_BASE}/1/clouddrive/file/v2/play/project", fid, cookie)
             }
         }
+
+    private fun UcProbeOutcome.Unavailable.isSessionAuthFailure(): Boolean =
+        httpCode in SESSION_AUTH_CODES || SESSION_AUTH_CODES.any { reason.contains("code=$it") }
 
     private fun playProject(url: String, fid: String, cookie: String): UcProbeOutcome<PlayLink> {
         val body = JSONObject()

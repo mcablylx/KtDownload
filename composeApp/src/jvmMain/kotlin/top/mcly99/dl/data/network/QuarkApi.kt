@@ -13,6 +13,7 @@ import top.mcly99.dl.data.network.model.QuotaInfo
 import top.mcly99.dl.data.network.model.ShareFile
 import top.mcly99.dl.data.network.model.ShareInfo
 import top.mcly99.dl.data.network.model.ShareToken
+import top.mcly99.dl.utils.AppLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -387,38 +388,60 @@ class QuarkApi(
         }.getOrNull()
     }
 
+    /**
+     * P1-03：登录态取链遇到鉴权失败（401/403/31001）时，剥离过期的 `__puus` 请求
+     * `/config` 让服务端重新下发，用合并后的 Cookie 重试**一次**（只做一次，死循环风险）。
+     * 刷新出的 Cookie 由 [refreshSession] 经 [cookieSink] 回写账号池（CloudDriveService 接线）。
+     */
+    private suspend fun <T> withSessionRecovery(cookie: String, block: suspend (String) -> T): T =
+        try {
+            block(cookie)
+        } catch (e: QuarkApiException) {
+            if (e.code !in SESSION_AUTH_CODES || !cookie.contains("__puus=")) throw e
+            val refreshed = refreshSession(cookie)
+            if (refreshed.isNullOrBlank() || refreshed == cookie) throw e
+            AppLogger.info("QuarkApi", "取链鉴权失败，已刷新 __puus 会话并重试一次")
+            block(refreshed)
+        }
+
+    private val SESSION_AUTH_CODES = setOf(401, 403, 31001)
+
     /** 6.1 获取下载直链 */
-    suspend fun getDownloadLink(fid: String, cookie: String): DownloadLink? = withContext(Dispatchers.IO) {
-        val body = JSONObject().put("fids", JSONArray().put(fid)).toString()
-        val request = postJson(QuarkConstants.DOWNLOAD_URL, cookie, body)
-        val response = client.newCall(request).execute()
-        val bodyStr = response.use {
-            mergeCookieFromResponse(request, it)
-            it.body?.string() ?: throw QuarkApiException("获取下载链接失败：响应为空")
-        }
-        val json = runCatching { JSONObject(bodyStr) }.getOrElse {
-            throw QuarkApiException("响应解析失败")
-        }
-        if (!response.isSuccessful) {
-            throw QuarkApiException("获取下载链接失败（HTTP ${response.code}）", response.code)
-        }
-        if (json.hasBusinessError()) {
-            // 失败响应无 status 字段（默认0），用 code 识别（如 21001 file not found）
-            throw QuarkApiException(
-                json.optString("message").ifBlank { "获取下载链接失败" },
-                json.optInt("code")
+    suspend fun getDownloadLink(fid: String, cookie: String): DownloadLink? =
+        withSessionRecovery(cookie) { effectiveCookie -> getDownloadLinkOnce(fid, effectiveCookie) }
+
+    private suspend fun getDownloadLinkOnce(fid: String, cookie: String): DownloadLink? =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject().put("fids", JSONArray().put(fid)).toString()
+            val request = postJson(QuarkConstants.DOWNLOAD_URL, cookie, body)
+            val response = client.newCall(request).execute()
+            val bodyStr = response.use {
+                mergeCookieFromResponse(request, it)
+                it.body?.string() ?: throw QuarkApiException("获取下载链接失败：响应为空")
+            }
+            val json = runCatching { JSONObject(bodyStr) }.getOrElse {
+                throw QuarkApiException("响应解析失败")
+            }
+            if (!response.isSuccessful) {
+                throw QuarkApiException("获取下载链接失败（HTTP ${response.code}）", response.code)
+            }
+            if (json.hasBusinessError()) {
+                // 失败响应无 status 字段（默认0），用 code 识别（如 21001 file not found）
+                throw QuarkApiException(
+                    json.optString("message").ifBlank { "获取下载链接失败" },
+                    json.optInt("code")
+                )
+            }
+            val array = json.optJSONArray("data") ?: throw QuarkApiException("响应缺少 data")
+            if (array.length() == 0) throw QuarkApiException("未返回下载链接")
+            val item = array.optJSONObject(0) ?: throw QuarkApiException("未返回下载链接")
+            DownloadLink(
+                fid = item.optString("fid"),
+                filename = item.optString("file_name").ifEmpty { item.optString("filename") },
+                downloadUrl = item.optString("download_url"),
+                size = item.optLong("size")
             )
         }
-        val array = json.optJSONArray("data") ?: throw QuarkApiException("响应缺少 data")
-        if (array.length() == 0) throw QuarkApiException("未返回下载链接")
-        val item = array.optJSONObject(0) ?: throw QuarkApiException("未返回下载链接")
-        DownloadLink(
-            fid = item.optString("fid"),
-            filename = item.optString("file_name").ifEmpty { item.optString("filename") },
-            downloadUrl = item.optString("download_url"),
-            size = item.optLong("size")
-        )
-    }
 
     /**
      * 6.1b 游客分享取链（未登录直链，实测仅约 50MB 以内的小文件可用）。
@@ -492,6 +515,16 @@ class QuarkApi(
      * @throws QuarkApiException 登录态失效（31001）、分享失效、风控频控等
      */
     suspend fun getShareDownloadLinkWithoutSave(
+        fid: String,
+        fidToken: String,
+        shareId: String,
+        stoken: String,
+        cookie: String
+    ): DownloadLink? = withSessionRecovery(cookie) { effectiveCookie ->
+        getShareDownloadLinkWithoutSaveOnce(fid, fidToken, shareId, stoken, effectiveCookie)
+    }
+
+    private suspend fun getShareDownloadLinkWithoutSaveOnce(
         fid: String,
         fidToken: String,
         shareId: String,

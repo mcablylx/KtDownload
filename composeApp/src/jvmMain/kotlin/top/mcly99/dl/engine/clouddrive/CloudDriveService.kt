@@ -42,12 +42,17 @@ import top.mcly99.dl.data.repository.ShareResolveRepository
 import top.mcly99.dl.data.repository.UCResolveRepository
 import top.mcly99.dl.data.repository.XunleiResolveRepository
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.net.Proxy
 import java.util.concurrent.ConcurrentHashMap
 
 /** 按「平台 + 凭证」缓存的 Repository 上限；账号轮换场景下防止长期运行无界增长 */
 private const val MAX_CACHED_REPOSITORIES = 64
+
+/** P1-04：刷新失败后的冷却窗口，避免批量请求同时重试把 refresh_token 打废 */
+private const val TOKEN_REFRESH_FAILURE_COOLDOWN_MS = 30_000L
 
 /**
  * 「云盘」工具对解析器的调用契约。
@@ -236,6 +241,10 @@ class CloudDriveService(
      * 只有替换掉这一层，「游客 / 免转存 / 转存回落」三条路径才能不发真实网络请求地断言。
      */
     private val repositoryOverride: ((SharePlatform) -> ShareResolveRepository)? = null,
+    /** P1-03 / P1-04：API 构造的测试注入点（生产用默认实现），便于断言 Cookie 自愈接线与刷新并发。 */
+    private val ucApiFactory: () -> UCApi = { UCApi() },
+    private val quarkApiFactory: () -> QuarkApi = { QuarkApi() },
+    private val xunleiApiFactory: () -> XunleiApi = { XunleiApi() },
 ) : CloudDriveApi {
 
     /** 刷新出的新凭证要写回哪儿（由 ViewModel 接到网盘列表的账号卡上） */
@@ -249,8 +258,35 @@ class CloudDriveService(
     private val repositoryOrder = java.util.concurrent.ConcurrentLinkedQueue<RepositoryKey>()
     private val repositoryLock = Any()
 
+    /** P1-04：按旧凭证维度共享迅雷刷新结果与单飞锁，避免并发重复消费 refresh_token */
+    private val xunleiRefreshStates = ConcurrentHashMap<String, XunleiRefreshState>()
+
     override fun bindCredentialSink(sink: (SharePlatform, String, String) -> Unit) {
         credentialSink = sink
+    }
+
+    /**
+     * P1-03：UC / 夸克的 `__puus` 自愈回写链路。
+     *
+     * 两个 API 都定义了 `cookieSink`，但此前全仓库没有赋值点，`refreshSession()` 也无人调用，
+     * 登录超过 `__puus` 的约 3 小时有效期后取链只会持续失败。这里把回调接到已有的
+     * [credentialSink]（它按「本次请求的旧凭证」精确定位账号行并落库），既能自愈，
+     * 又不会把 B 账号刷新出的 Cookie 写进 A 账号。
+     */
+    private fun bindCookieSink(platform: SharePlatform, api: UCApi) {
+        api.cookieSink = { merged, requestCookie ->
+            if (merged.isNotBlank() && merged != requestCookie) {
+                credentialSink?.invoke(platform, requestCookie, merged)
+            }
+        }
+    }
+
+    private fun bindCookieSink(platform: SharePlatform, api: QuarkApi) {
+        api.cookieSink = { merged, requestCookie ->
+            if (merged.isNotBlank() && merged != requestCookie) {
+                credentialSink?.invoke(platform, requestCookie, merged)
+            }
+        }
     }
 
     /**
@@ -262,6 +298,12 @@ class CloudDriveService(
      * 被判过期。P2-10：写回时把**本次请求用的旧凭证**一并带出，账号池按旧值定位账号；
      * 不再经服务级共享字段中转，避免并发时串号。
      *
+     * P1-04：主动 `ensureFreshToken()` 与被动 401 分支共用本函数，按**旧凭证**维度
+     * single-flight：N 个协程并发时只有一个拿旧 refresh_token 真正发刷新请求，
+     * 其余等待后直接复用同一份结果。OAuth2 的 refresh_token 通常一次性轮换，
+     * 此前并发刷新会让先成功者写回、其余失败被上层误判成「登录已过期」。
+     * 刷新状态同时是 Repository 的「最新凭证」来源，避免 `tokens()` 一直读构造时的旧快照。
+     *
      * @return 新 (access_token, refresh_token)；没有 refresh_token 或服务端拒绝时 null
      */
     private suspend fun refreshXunleiToken(
@@ -271,18 +313,43 @@ class CloudDriveService(
     ): Pair<String, String>? {
         val current = XunleiDriveCredential.parse(requestCredential) ?: return null
         if (current.refreshToken.isBlank()) return null
-        val device = deviceIdHint.ifBlank { current.deviceId }
-        val fresh = api.refreshToken(current.refreshToken, device, XunleiWebCredential.AUTH_TYPE) ?: return null
-        val next = current.copy(
-            accessToken = fresh.first,
-            // 服务端偶尔只回 access_token：那就沿用旧 refresh_token，别把它清空
-            refreshToken = fresh.second.ifBlank { current.refreshToken },
-        )
-        val json = next.toJson()
-        // P2-10：不再写 `credential = json`。旧凭证由调用链显式传入，刷新结果只经 sink 落库。
-        credentialSink?.invoke(SharePlatform.XUNLEI, requestCredential, json)
-        return fresh.first to next.refreshToken
+        val state = xunleiRefreshStates.computeIfAbsent(requestCredential) { XunleiRefreshState() }
+        return state.mutex.withLock {
+            // 已被别的协程刷新成功：直接返回最新凭证，不再用旧 refresh_token 发请求
+            state.latestCredential?.let { latest ->
+                XunleiDriveCredential.parse(latest)?.let { fresh ->
+                    return@withLock fresh.accessToken to fresh.refreshToken
+                }
+            }
+            // 刚失败过就别让所有并发请求各自重试（同样会浪费一次性 refresh_token）
+            if (System.currentTimeMillis() - state.failedAtMs < TOKEN_REFRESH_FAILURE_COOLDOWN_MS) {
+                return@withLock null
+            }
+            val device = deviceIdHint.ifBlank { current.deviceId }
+            val fresh = api.refreshToken(current.refreshToken, device, XunleiWebCredential.AUTH_TYPE)
+            if (fresh == null) {
+                state.failedAtMs = System.currentTimeMillis()
+                return@withLock null
+            }
+            val next = current.copy(
+                accessToken = fresh.first,
+                // 服务端偶尔只回 access_token：那就沿用旧 refresh_token，别把它清空
+                refreshToken = fresh.second.ifBlank { current.refreshToken },
+            )
+            val json = next.toJson()
+            // P2-10：旧凭证由调用链显式传入，刷新结果只经 sink 落库，避免多账号串号
+            state.latestCredential = json
+            credentialSink?.invoke(SharePlatform.XUNLEI, requestCredential, json)
+            fresh.first to next.refreshToken
+        }
     }
+
+    /** P1-04：旧凭证 → 刷新状态（含最新凭证），按账号隔离；单飞锁保证一次性 refresh_token 只用一次 */
+    private class XunleiRefreshState(
+        val mutex: Mutex = Mutex(),
+        @Volatile var latestCredential: String? = null,
+        @Volatile var failedAtMs: Long = 0L,
+    )
 
     // P3-06：删除旧的一次性 applyProxy(Proxy?) —— 它会把 HttpClients 的现取
     // proxyProvider 覆盖成固定快照（跟随系统 / 用户改设置后云盘链路不跟随）。
@@ -579,8 +646,14 @@ class CloudDriveService(
     }
 
     private fun createRepository(platform: SharePlatform, credential: String): ShareResolveRepository = when (platform) {
-        SharePlatform.QUARK -> QuarkResolveRepository(QuarkApi())
-        SharePlatform.UC -> UCResolveRepository(UCApi())
+        SharePlatform.QUARK -> quarkApiFactory().let { api ->
+            bindCookieSink(platform, api)
+            QuarkResolveRepository(api)
+        }
+        SharePlatform.UC -> ucApiFactory().let { api ->
+            bindCookieSink(platform, api)
+            UCResolveRepository(api)
+        }
         SharePlatform.BAIDU -> BaiduResolveRepository(BaiduApi())
         SharePlatform.C139 -> C139ResolveRepository(C139Api())
         SharePlatform.PAN115 -> Pan115ResolveRepository(Pan115Api())
@@ -593,8 +666,11 @@ class CloudDriveService(
         // P2-10：这里捕获的是本 Repository 自己的凭证快照；换账号会走到新的缓存 key，
         // 刷新出的新 token 经 credentialSink 写回账号池，下一次请求自然用新 key。
         SharePlatform.XUNLEI -> {
-            val xunleiApi = XunleiApi()
-            fun tokens(): XunleiDriveCredential? = XunleiDriveCredential.parse(credential)
+            val xunleiApi = xunleiApiFactory()
+            // P1-04：刷新成功后从共享状态里读最新凭证，而不是一直用构造时的旧快照；
+            // 冷启动 / 未刷新时就是本 Repository 自己的那份凭证，主账号语义不变。
+            fun tokens(): XunleiDriveCredential? =
+                XunleiDriveCredential.parse(xunleiRefreshStates[credential]?.latestCredential ?: credential)
 
             // 网页 token 的 captcha 只能用网页 9 盐现签，App 通道的签名会被判 client_id not match
             // P2-10：tokens() 解析的是本次 Repository 自己的凭证快照，不是共享可变字段
@@ -634,7 +710,9 @@ class CloudDriveService(
                 // Cookie 串），不是裸 access_token。这里直接解析出该账号自己的三件套，
                 // 让 identityFor / 配额 / 转存都用它；解析不到时仓库层回退主账号，行为不变（P1-03）。
                 accountByTokenProvider = { raw ->
-                    XunleiDriveCredential.parse(raw)?.takeIf { it.isUsable }?.let { cred ->
+                    // P1-04：非主账号凭证若刚被刷新过，也要读到新 token（同一份旧凭证的仓库）
+                    val parsed = if (raw == credential) tokens() else XunleiDriveCredential.parse(raw)
+                    parsed?.takeIf { it.isUsable }?.let { cred ->
                         XunleiAccountEntity(
                             accessToken = cred.accessToken,
                             refreshToken = cred.refreshToken,
