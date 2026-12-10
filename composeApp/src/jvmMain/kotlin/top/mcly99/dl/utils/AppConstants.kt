@@ -48,6 +48,18 @@ object AppConstants {
     /** 认证首行的等待上限：未认证连接不得靠 30s soTimeout 长期挂住 */
     const val TRANSFER_AUTH_TIMEOUT_MS = 5_000
 
+    // ---- 局域网接收的配对（v2 握手）----
+    /** 配对码位数：6 位数字，用户在发送端手输 */
+    const val PAIRING_CODE_LENGTH = 6
+    /** 挑战随机数长度（128 bit），每次握手都重新生成，防重放 */
+    const val PAIRING_NONCE_BYTES = 16
+    /** 单个来源 IP 在一个窗口内允许的配对失败次数 */
+    const val TRANSFER_AUTH_MAX_FAILURES = 5
+    const val TRANSFER_AUTH_FAILURE_WINDOW_MS = 60_000L
+    const val TRANSFER_AUTH_LOCKOUT_MS = 60_000L
+    /** 失败记录按来源 IP 计数，上限防止 0.0.0.0 暴露时被大量来源撑大内存 */
+    const val MAX_TRACKED_AUTH_IPS = 256
+
     // ---- 下载引擎 ----
     const val MULTI_THREAD_THRESHOLD_BYTES = 10L * 1024 * 1024
     const val CONNECT_TIMEOUT_MS = 15_000
@@ -193,6 +205,15 @@ object AppConstants {
     const val PORT_INPUT_REVERT_MS = 3_000L
     const val COPY_FEEDBACK_MS = 1_500L
     const val TRAY_MENU_DEBOUNCE_MS = 300L
+
+    /**
+     * 发出退出请求后，等多久还没退干净就强制结束进程。
+     *
+     * `exitApplication()` 只负责让 Compose 收尾；AWT 事件线程、托盘图标、JCEF 子进程
+     * 或某个非守护线程只要还有一个没放手，JVM 就不会自己退出，表现为「窗口没了、
+     * 托盘图标还在、进程还在」。到点直接 `halt` 兜底，保证「点退出 = 真的全退」。
+     */
+    const val EXIT_FORCE_HALT_DELAY_MS = 4_000L
 
     /**
      * 从托盘唤起窗口后，等窗口真正显示出来再置前的延时。

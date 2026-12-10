@@ -153,6 +153,19 @@ class WebUploadServer(
     @Volatile
     var onTokenRotated: (String) -> Unit = {}
 
+    /**
+     * 网页上传是否要求访问令牌。
+     *
+     * - `true`（默认）：必须先 `GET /session?token=xxx` 换会话 Cookie，直接访问 `/` 一律 403。
+     * - `false`：局域网内任何设备直接 `http://ip:port/` 就能打开上传页并写文件。
+     *
+     * 只影响**浏览器这条链路**；9877 的接收校验由 [TransferEngine] 自己管（配对码），
+     * 但两者由设置里的同一个开关驱动，关闭等于把两条链路一起敞开，只应在可信网络里用，
+     * 切换时记一条 warn 日志。
+     */
+    @Volatile
+    var requireToken: Boolean = true
+
     /** 失败尝试按来源 IP 记录的滑动窗口状态 */
     private val tokenFailures = ConcurrentHashMap<String, TokenFailure>()
 
@@ -222,6 +235,26 @@ class WebUploadServer(
         sessions.clear()
         onTokenRotated(fresh)
         return fresh
+    }
+
+    /**
+     * 切换「网页上传是否要求令牌」。
+     *
+     * 两个方向都要作废既有会话：关掉时旧 Cookie 已经没意义，开启时更不能留下
+     * 「免令牌期间建立的访问继续有效」的窗口。开启时顺带轮转令牌，让此前发出去的
+     * 旧地址立即失效。
+     */
+    fun applyRequireToken(required: Boolean) {
+        if (requireToken == required) return
+        requireToken = required
+        sessions.clear()
+        tokenFailures.clear()
+        if (required) {
+            rotateAccessToken()
+            AppLogger.info("WebUpload", "网页上传已恢复令牌校验，旧地址与旧会话全部作废")
+        } else {
+            AppLogger.warn("WebUpload", "网页上传已关闭令牌校验：局域网内任何设备都能直接访问上传页")
+        }
     }
 
     /** 失败尝试限速：返回剩余锁定毫秒（0 = 未锁定）。 */
@@ -426,9 +459,14 @@ class WebUploadServer(
         return "127.0.0.1"
     }
 
-    /** 给界面展示用的一次性引导地址；浏览器登录后地址栏会回到无 token 的 `/` */
+    /**
+     * 给界面展示用的访问地址。
+     *
+     * 要求令牌时是一次性引导地址，浏览器登录后地址栏会回到无 token 的 `/`；
+     * 关闭令牌校验后就是朴素的 `http://ip:port/`，别人手敲也能打开。
+     */
     fun accessUrl(hostPort: String = "${getLocalIp()}:$port"): String =
-        "http://$hostPort/session?token=$accessToken"
+        if (requireToken) "http://$hostPort/session?token=$accessToken" else "http://$hostPort/"
 
     // ------------------------------------------------------------------ HTTP
 
@@ -470,8 +508,9 @@ class WebUploadServer(
     private fun decode(s: String): String =
         runCatching { URLDecoder.decode(s.replace("+", " "), "UTF-8") }.getOrDefault(s)
 
-    /** 校验访问令牌；失败时已写出 403 / 429 响应 */
+    /** 校验访问令牌；失败时已写出 403 / 429 响应。关闭令牌校验时一律放行 */
     private fun checkToken(exchange: HttpExchange): Boolean {
+        if (!requireToken) return true
         val supplied = queryParams(exchange.requestURI.rawQuery)["token"].orEmpty()
         val ip = runCatching { exchange.remoteAddress?.address?.hostAddress }
             .getOrNull().orEmpty().ifBlank { "unknown" }
@@ -527,8 +566,12 @@ class WebUploadServer(
         sessions.entries.removeAll { (_, session) -> session.expiresAtMs <= now }
     }
 
-    /** 校验会话 Cookie；失败时已写出 403。会话 id 是 128 bit 随机值，不做 URL 回退。 */
+    /**
+     * 校验会话 Cookie；失败时已写出 403。会话 id 是 128 bit 随机值，不做 URL 回退。
+     * 关闭令牌校验后不再要求 Cookie —— 直接访问 `http://ip:port/` 就能打开上传页。
+     */
     private fun checkSession(exchange: HttpExchange): Boolean {
+        if (!requireToken) return true
         val cookie = exchange.requestHeaders.getFirst("Cookie").orEmpty()
         val id = cookie.split(';')
             .map { it.trim() }

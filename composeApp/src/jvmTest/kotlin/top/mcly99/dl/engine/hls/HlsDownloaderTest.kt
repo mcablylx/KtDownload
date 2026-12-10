@@ -53,6 +53,11 @@ class HlsDownloaderTest {
     private var evilExecutor: ExecutorService? = null
     private val evilCookies = Collections.synchronizedList(mutableListOf<String?>())
 
+    /** P1-NEW-02：模拟跨域 variant 播放列表主机（另一个端口 = 另一个 host:port） */
+    private var variantServer: HttpServer? = null
+    private var variantExecutor: ExecutorService? = null
+    private val variantCookies = Collections.synchronizedList(mutableListOf<String?>())
+
     /** `/swap/` 这一组路由的可变状态，用来模拟「同一条播放列表地址背后换了内容」 */
     @Volatile
     private var swapSign = ""
@@ -101,6 +106,8 @@ class HlsDownloaderTest {
         proxyExecutor?.shutdownNow()
         evilServer?.stop(0)
         evilExecutor?.shutdownNow()
+        variantServer?.stop(0)
+        variantExecutor?.shutdownNow()
         tempDir.deleteRecursively()
     }
 
@@ -161,6 +168,57 @@ class HlsDownloaderTest {
         assertTrue(
             evilCookies.all { it == null },
             "播放列表指定的第三方主机不能收到会话 Cookie，实际=${evilCookies}",
+        )
+    }
+
+    /**
+     * P1-NEW-02：跨域 variant 播放列表必须收到会话 Cookie。
+     *
+     * 回归背景：P1-07 引入 `credentialHosts` 后，variant 的 host 要等 `loadMedia` 返回之后
+     * 才被加进可信集合 —— 而 variant 播放列表**自身的请求**发生在 `loadMedia` 内部。
+     * 于是「master 在 A 域、variant 在 B 域且需要 Cookie 鉴权」的真实流会直接 403，
+     * 表现为「m3u8 能解析但下不动」。
+     *
+     * 这里用**另一个端口**的服务器充当 variant 域（`hostOf` 按 `host:port` 比对，
+     * 同端口会被当成可信主机而测不出问题），并让它在缺 Cookie 时回 403。
+     */
+    @Test
+    fun a_cross_origin_variant_playlist_receives_the_session_cookie() = runBlocking {
+        val session = "SESSION=top-secret"
+        val variantUrl = startVariantServer(requiredCookie = session)
+        val outDir = File(tempDir, "xorigin-variant.hls")
+
+        val result = downloader(cookie = session).download(url("/xorigin/index.m3u8"), outDir)
+
+        assertEquals(1, result.segments.size, "variant 的分片应下载成功")
+        assertContentEquals(hiData, result.segments[0].readBytes())
+        assertEquals(
+            session,
+            variantCookies.firstOrNull(),
+            "主列表指定的 variant 播放列表是主动跟随的下一跳，必须收到会话 Cookie" +
+                "（修复前这里为 null → variant 返回 403 → 整个任务失败）",
+        )
+    }
+
+    /**
+     * P1-NEW-02 的边界：信任只到 variant 这一跳，**variant 内容里的分片**仍不可信。
+     *
+     * 与上一个用例配对 —— 如果只测「variant 收到 Cookie」，很容易把实现改成
+     * 「一路信任下去」，那样 `#EXT-X-KEY:URI` 指向的第三方主机又能拿到会话（P1-07 回归）。
+     */
+    @Test
+    fun a_segment_uri_inside_a_cross_origin_variant_still_gets_no_cookie() = runBlocking {
+        val session = "SESSION=top-secret"
+        // variant 主机提供播放列表，但分片指向第三个主机
+        startVariantServer(requiredCookie = session, segmentOnEvilHost = true)
+        val outDir = File(tempDir, "xorigin-evilseg.hls")
+
+        val result = downloader(cookie = session).download(url("/xorigin-evilseg/index.m3u8"), outDir)
+
+        assertEquals(1, result.segments.size, "分片由第三方主机提供，下载仍应成功")
+        assertTrue(
+            evilCookies.all { it == null },
+            "variant 内容里的分片 URI 仍属不可信输入，不能收到会话 Cookie，实际=${evilCookies}",
         )
     }
 
@@ -551,7 +609,12 @@ class HlsDownloaderTest {
         evil.executor = pool
         evil.createContext("/") { exchange ->
             evilCookies.add(exchange.requestHeaders.getFirst("Cookie"))
-            respond(exchange, aesKey)
+            // P1-NEW-02 的边界用例会拿它当「分片主机」，此时要给分片内容而不是密钥
+            if (exchange.requestURI.path.endsWith(".ts")) {
+                respond(exchange, hiData)
+            } else {
+                respond(exchange, aesKey)
+            }
         }
         evil.start()
         evilServer = evil
@@ -562,6 +625,66 @@ class HlsDownloaderTest {
     /** evil 服务在测试里必须先于播放列表请求启动，URL 在路由里动态取 */
     private fun evilKeyUrl(): String =
         evilServer?.let { "http://127.0.0.1:${it.address.port}/key.bin" } ?: error("evil server 未启动")
+
+    /**
+     * 启动一个充当「跨域 variant 播放列表主机」的服务（P1-NEW-02）。
+     *
+     * 必须用**另一个端口**：`hostOf` 按 `host:port` 比对，同端口会被判成可信主机，
+     * 那样测不出「variant 请求发生在信任建立之前」这个缺陷。
+     *
+     * @param requiredCookie 缺它就回 403 —— 模拟需要会话鉴权的 variant CDN
+     * @param segmentOnEvilHost 分片 URI 指向 evil 主机（验证信任不越过 variant 这一跳）
+     * @return variant 播放列表的完整 URL
+     */
+    private fun startVariantServer(
+        requiredCookie: String,
+        segmentOnEvilHost: Boolean = false,
+    ): String {
+        if (segmentOnEvilHost) startEvilKeyServer()
+        val variant = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val pool = Executors.newFixedThreadPool(2)
+        variant.executor = pool
+        variant.createContext("/") { exchange ->
+            variantCookies.add(exchange.requestHeaders.getFirst("Cookie"))
+            if (exchange.requestHeaders.getFirst("Cookie") != requiredCookie) {
+                // 没有会话就拒绝：修复前 variant 请求不带 Cookie，这里会真的回 403
+                respondError(exchange, 403)
+                return@createContext
+            }
+            val path = exchange.requestURI.path
+            when {
+                path.endsWith(".m3u8") -> {
+                    // 分片要么在本主机（正常），要么指向 evil 主机（测信任边界）
+                    val segmentUri = if (segmentOnEvilHost) {
+                        evilServer?.let { "http://127.0.0.1:${it.address.port}/seg0.ts" } ?: "seg0.ts"
+                    } else {
+                        "seg0.ts"
+                    }
+                    respondText(
+                        exchange,
+                        """
+                        #EXTM3U
+                        #EXT-X-VERSION:3
+                        #EXT-X-TARGETDURATION:4
+                        #EXT-X-MEDIA-SEQUENCE:0
+                        #EXTINF:4.0,
+                        $segmentUri
+                        #EXT-X-ENDLIST
+                        """.trimIndent(),
+                    )
+                }
+                else -> respond(exchange, hiData)
+            }
+        }
+        variant.start()
+        variantServer = variant
+        variantExecutor = pool
+        return "http://127.0.0.1:${variant.address.port}/hi.m3u8"
+    }
+
+    /** variant 主机地址在路由里动态取（测试里先于主列表请求启动） */
+    private fun variantUrl(): String =
+        variantServer?.let { "http://127.0.0.1:${it.address.port}/hi.m3u8" } ?: error("variant server 未启动")
 
     private fun hitCount(path: String): Int = hits[path]?.get() ?: 0
 
@@ -623,6 +746,25 @@ class HlsDownloaderTest {
                 path.startsWith("/evilkey/seg") -> respond(
                     exchange,
                     encrypt(aesSegments[segmentIndex(path)], HlsAesDecryptor.ivFromHex(explicitIv)),
+                )
+
+                // P1-NEW-02：主列表指向「另一个端口」的 variant 播放列表
+                path == "/xorigin/index.m3u8" -> respondText(
+                    exchange,
+                    """
+                    #EXTM3U
+                    #EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720
+                    ${variantUrl()}
+                    """.trimIndent(),
+                )
+                // 同上，但 variant 里的分片指向 evil 主机（验证信任不越过 variant 这一跳）
+                path == "/xorigin-evilseg/index.m3u8" -> respondText(
+                    exchange,
+                    """
+                    #EXTM3U
+                    #EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720
+                    ${variantUrl()}
+                    """.trimIndent(),
                 )
 
                 path == "/fmp4/index.m3u8" -> respondText(

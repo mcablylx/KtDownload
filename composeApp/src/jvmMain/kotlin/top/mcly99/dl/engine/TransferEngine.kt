@@ -25,9 +25,36 @@ import java.io.InputStream
 import java.io.OutputStreamWriter
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 /** 待发送文件；[remotePath] 是相对发送根的路径（`/` 分隔），接收端据此还原目录结构 */
 data class OutgoingFile(val file: File, val remotePath: String)
+
+/**
+ * 一次发送的最终结果。
+ *
+ * 原来只有 `Boolean`，配对失败与「网线拔了」在界面上都是同一句「传输失败或已取消」，
+ * 用户根本不知道该去问对方要配对码。这里把**需要配对码 / 配对码不对**单独拆出来，
+ * 界面才能给出可执行的提示。
+ */
+enum class SendOutcome {
+    /** 全部发完 */
+    SENT,
+
+    /** 用户取消（协程取消或 socket 被 cancelSend 关闭） */
+    CANCELLED,
+
+    /** 对端要求配对码，但这次发送没有带（发送端不该走到这里，UI 会先弹输入框） */
+    PAIRING_REQUIRED,
+
+    /** 配对码不对，或对端把该来源 IP 锁了 */
+    PAIRING_REJECTED,
+
+    /** 连接失败 / IO 错误等 */
+    FAILED,
+}
 
 /**
  * 局域网文件传输引擎
@@ -101,6 +128,99 @@ class TransferEngine(
     @Volatile
     var accessToken: String = ""
 
+    /**
+     * 配对码：接收端在界面上显示、发送端用户手输的 6 位数字。
+     *
+     * 与 [accessToken] 的分工：
+     * - [accessToken] 是 128 bit 的完整令牌，两端本机自动带，用户无感 —— 但它**只在同一台
+     *   机器上成立**（每台机器各自随机生成），跨设备发送时发送端拿不到对方的令牌，
+     *   所以「局域网发文件」在这条路上永远发不出去。
+     * - [pairingCode] 是给人看的短码：接收端显示、发送端输入，接收端据此校验，
+     *   跨设备才真正可用。
+     *
+     * 空串 = 没有可用的配对码（未接线 / 关闭配对）。
+     */
+    @Volatile
+    var pairingCode: String = ""
+        private set
+
+    /**
+     * 「接收文件是否要求配对」开关，null 表示**未接线**。
+     *
+     * - `null`：保持旧行为 —— 只要 [accessToken] 非空就启用认证（未接线的场景与旧测试）。
+     * - `true`：要求配对（v2 握手挑战-应答）。
+     * - `false`：任何连接都能直接发文件，局域网内完全敞开（对应设置里的开关关闭）。
+     */
+    @Volatile
+    private var pairingEnabled: Boolean? = null
+
+    /** 配对失败按来源 IP 记录的滑动窗口状态 */
+    private val authFailures = ConcurrentHashMap<String, AuthFailure>()
+
+    private class AuthFailure(
+        @Volatile var count: Int,
+        @Volatile var windowStartMs: Long,
+        @Volatile var blockedUntilMs: Long,
+    )
+
+    /** 当前是否要求配对 */
+    private fun authRequired(): Boolean = when (pairingEnabled) {
+        true -> true
+        false -> false
+        null -> accessToken.isNotBlank()
+    }
+
+    /** 对外暴露给发现广播用：对方据此决定要不要弹配对码输入框 */
+    val pairingAdvertised: Boolean get() = authRequired()
+
+    /**
+     * 切换「接收文件是否要求配对」（对应设置里的局域网令牌开关）。
+     *
+     * 从关到开会**换一枚新配对码**：关闭期间旧码已经跟着广播敞出去了，重新启用时必须作废。
+     * 失败计数一并清空，避免旧状态误伤新码的合法请求。
+     */
+    fun applyRequirePairing(required: Boolean) {
+        if (pairingEnabled == required) return
+        pairingEnabled = required
+        authFailures.clear()
+        if (required) {
+            pairingCode = newPairingCode()
+            AppLogger.info("TransferEngine", "局域网接收已启用配对校验")
+        } else {
+            AppLogger.warn("TransferEngine", "局域网接收已关闭配对校验：同网段任何设备都能直接发文件进来")
+        }
+    }
+
+    /** 失败限速：返回剩余锁定毫秒（0 = 未锁定） */
+    private fun authLockRemaining(ip: String, now: Long): Long {
+        val state = authFailures[ip] ?: return 0L
+        return (state.blockedUntilMs - now).coerceAtLeast(0L)
+    }
+
+    private fun noteAuthFailure(ip: String, now: Long) {
+        if (authFailures.size > AppConstants.MAX_TRACKED_AUTH_IPS) {
+            authFailures.entries.removeAll { (_, s) ->
+                s.blockedUntilMs <= now && now - s.windowStartMs >= AppConstants.TRANSFER_AUTH_FAILURE_WINDOW_MS
+            }
+        }
+        authFailures.compute(ip) { _, existing ->
+            val state = existing ?: AuthFailure(0, now, 0L)
+            if (now - state.windowStartMs >= AppConstants.TRANSFER_AUTH_FAILURE_WINDOW_MS) {
+                state.count = 0
+                state.windowStartMs = now
+            }
+            state.count += 1
+            if (state.count >= AppConstants.TRANSFER_AUTH_MAX_FAILURES) {
+                state.blockedUntilMs = now + AppConstants.TRANSFER_AUTH_LOCKOUT_MS
+            }
+            state
+        }
+    }
+
+    private fun clearAuthFailure(ip: String) {
+        authFailures.remove(ip)
+    }
+
     /** 接收并发上限，避免任意主机用大量连接打满线程/磁盘 */
     private val transferSemaphore = Semaphore(AppConstants.MAX_CONCURRENT_TRANSFERS)
 
@@ -144,6 +264,52 @@ class TransferEngine(
             "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
             "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
         )
+
+        /** v2 握手首行前缀 */
+        internal const val HELLO_PREFIX = "HELLO|"
+        internal const val CHALLENGE_PREFIX = "CHALLENGE|"
+        internal const val AUTH_PREFIX = "AUTH|"
+        internal const val READY_LINE = "READY"
+        internal const val DENIED_LINE = "DENIED"
+
+        private val RANDOM = SecureRandom()
+
+        /** 6 位数字配对码；用 `SecureRandom`，不要 `Random().nextInt(1_000_000)` */
+        private fun newPairingCode(): String {
+            val value = RANDOM.nextInt(1_000_000)
+            return value.toString().padStart(AppConstants.PAIRING_CODE_LENGTH, '0')
+        }
+
+        /** 每次握手的挑战随机数（128 bit，小写 hex） */
+        private fun newNonce(): String {
+            val bytes = ByteArray(AppConstants.PAIRING_NONCE_BYTES)
+            RANDOM.nextBytes(bytes)
+            return bytes.toHex()
+        }
+
+        private fun ByteArray.toHex(): String = buildString(size * 2) {
+            for (b in this@toHex) {
+                val v = b.toInt() and 0xff
+                append(Character.forDigit(v ushr 4, 16))
+                append(Character.forDigit(v and 0x0f, 16))
+            }
+        }
+
+        /**
+         * 应答 = `HMAC-SHA256(key = 配对码, msg = 挑战随机数)` 的小写 hex。
+         *
+         * 挑战-应答而不是直接发明文配对码：同一条连接被抓包后无法重放（nonce 每次不同），
+         * 也不会把配对码本身泄出去。
+         */
+        private fun pairingResponse(code: String, nonce: String): String {
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(code.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+            return mac.doFinal(nonce.toByteArray(Charsets.UTF_8)).toHex()
+        }
+
+        /** 常量时间比较，避免靠「比较耗时」反推配对码 */
+        private fun constantTimeEquals(a: String, b: String): Boolean =
+            MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
     }
     
     /**
@@ -292,7 +458,10 @@ class TransferEngine(
 
         try {
             while (currentCoroutineContext().isActive) {
-                val message = "DISCOVERY|${AppConstants.DISCOVERY_PROTOCOL_VERSION}|$localDeviceId|$localDeviceName|$advertisedWebPort"
+                // 尾部多带一位「是否要求配对」：发送端据此决定要不要弹配对码输入框。
+                // 旧版解析按固定下标取前几段，多出来的字段会被忽略，协议保持向后兼容。
+                val message = "DISCOVERY|${AppConstants.DISCOVERY_PROTOCOL_VERSION}|$localDeviceId|" +
+                    "$localDeviceName|$advertisedWebPort|${if (authRequired()) "1" else "0"}"
                 val data = message.toByteArray(Charsets.UTF_8)
 
                 val interfaces = runCatching {
@@ -356,6 +525,8 @@ class TransferEngine(
                         val devicePort = parts.getOrNull(base + 2)?.toIntOrNull()
                             ?: AppConstants.DEFAULT_WEB_PORT
                         val ipAddress = packet.address.hostAddress ?: ""
+                        // 旧版广播没有这一段 → false（发送端不弹配对框，直接发）
+                        val requiresPairing = parts.getOrNull(base + 3) == "1"
 
                         // 忽略自己
                         if (deviceId != localDeviceId) {
@@ -364,7 +535,8 @@ class TransferEngine(
                                 name = deviceName,
                                 ipAddress = ipAddress,
                                 port = devicePort,
-                                lastSeen = System.currentTimeMillis()
+                                lastSeen = System.currentTimeMillis(),
+                                requiresPairing = requiresPairing,
                             )
                             
                             val isNew = !discoveredDevices.containsKey(deviceId)
@@ -501,22 +673,21 @@ class TransferEngine(
             // 预读导致文件数据丢失
             val bufferedInput = BufferedInputStream(socket.getInputStream(), AppConstants.TRANSFER_BUFFER_SIZE)
 
-            // P1-09：启用认证时，连接首行必须是 AUTH|<token>。校验放在任何 mkdirs / 写盘
-            // 之前，且认证阶段单独设短超时，防止未认证连接靠 30s soTimeout 长期挂住。
-            val requiredToken = accessToken
-            if (requiredToken.isNotBlank()) {
-                socket.soTimeout = AppConstants.TRANSFER_AUTH_TIMEOUT_MS
-                val authLine = readHeaderLine(bufferedInput)
-                // P2-18：与网页上传共用同一枚 128 bit 令牌，比较也统一走常量时间，
-                // 避免接收端留一个比 WebUploadServer 更弱的旁路
-                val expected = "AUTH|$requiredToken".toByteArray(Charsets.UTF_8)
-                if (authLine == null || !MessageDigest.isEqual(
-                        authLine.toByteArray(Charsets.UTF_8), expected
-                    )
-                ) {
-                    AppLogger.warn("TransferEngine", "拒绝接收：配对校验未通过（来源 $remoteIp）")
-                    return
-                }
+            // 握手阶段单独设短超时：未认证连接不得靠 30s soTimeout 长期挂住。
+            // 校验一律放在任何 mkdirs / 写盘之前。
+            socket.soTimeout = AppConstants.TRANSFER_AUTH_TIMEOUT_MS
+            val firstLine = readHeaderLine(bufferedInput) ?: return
+            // 免配对时首行可能就是一个 FILE| 头（旧发送端直接开传），不能当握手行吃掉
+            var pendingHeader: String? = null
+            if (firstLine.startsWith(HELLO_PREFIX)) {
+                if (!performV2Handshake(socket, bufferedInput, remoteIp)) return
+            } else if (authRequired()) {
+                if (!verifyLegacyAuth(firstLine, remoteIp)) return
+            } else if (firstLine.startsWith(AUTH_PREFIX)) {
+                // 配对已关闭：旧发送端仍然会带 AUTH 行，这里直接吃掉
+                AppLogger.debug("TransferEngine", "配对已关闭，忽略来源 $remoteIp 的 AUTH 行")
+            } else {
+                pendingHeader = firstLine
             }
             socket.soTimeout = AppConstants.SOCKET_TIMEOUT_MS
 
@@ -530,7 +701,8 @@ class TransferEngine(
             var fileCount = 0
 
             while (currentCoroutineContext().isActive) {
-                val fileInfo = readHeaderLine(bufferedInput) ?: break
+                val fileInfo = pendingHeader ?: readHeaderLine(bufferedInput) ?: break
+                pendingHeader = null
 
                 if (!fileInfo.startsWith("FILE|")) {
                     return
@@ -565,6 +737,9 @@ class TransferEngine(
                 // P1-09：以接收目录真实路径为根做 confined 校验，并拒绝中间路径的符号链接
                 if (!isWithinReceiveRoot(dir, outputFile)) {
                     AppLogger.warn("TransferEngine", "拒绝接收：目标路径越出接收目录")
+                    // P2-NEW-03：resolveUniqueFile 改成原子抢占后会真的创建 0 字节文件，
+                    // 这里提前返回必须把它删掉，否则越界路径上会留下空残片。
+                    runCatching { outputFile.delete() }
                     return
                 }
 
@@ -580,6 +755,72 @@ class TransferEngine(
         } finally {
             closeQuietly(socket, "TransferEngine")
         }
+    }
+
+    /**
+     * v2 握手：发送端发 `HELLO|...` → 这里回 `CHALLENGE|<nonce>` 或 `READY` →
+     * 发送端回 `AUTH|<HMAC-SHA256(配对码, nonce)>` → 这里回 `READY` / `DENIED`。
+     *
+     * 不要求配对时直接 `READY`，不发挑战 —— 这样「关掉开关」之后同网段任何设备
+     * 都能直接发文件进来（与网页上传开关关闭后的行为一致）。
+     */
+    private fun performV2Handshake(socket: Socket, input: InputStream, remoteIp: String): Boolean {
+        val writer = BufferedWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8))
+        if (!authRequired()) {
+            writer.write("$READY_LINE\n")
+            writer.flush()
+            return true
+        }
+        val now = System.currentTimeMillis()
+        if (authLockRemaining(remoteIp, now) > 0) {
+            AppLogger.warn("TransferEngine", "拒绝接收：来源 $remoteIp 配对失败次数过多，暂时锁定")
+            writer.write("$DENIED_LINE\n")
+            writer.flush()
+            return false
+        }
+        val nonce = newNonce()
+        writer.write("$CHALLENGE_PREFIX$nonce\n")
+        writer.flush()
+
+        val authLine = readHeaderLine(input)
+        val supplied = authLine?.takeIf { it.startsWith(AUTH_PREFIX) }?.removePrefix(AUTH_PREFIX)
+        val code = pairingCode
+        val expectedResponse = if (code.isNotBlank()) pairingResponse(code, nonce) else ""
+        // 完整令牌仍然被接受：同机 / 旧发送端回退路径靠它，安全性与配对码同级
+        val legacyOk = accessToken.isNotBlank() && supplied != null && constantTimeEquals(supplied, accessToken)
+        val ok = supplied != null && (
+            (expectedResponse.isNotEmpty() && constantTimeEquals(supplied, expectedResponse)) || legacyOk
+            )
+
+        if (!ok) {
+            noteAuthFailure(remoteIp, System.currentTimeMillis())
+            AppLogger.warn("TransferEngine", "拒绝接收：配对校验未通过（来源 $remoteIp）")
+            writer.write("$DENIED_LINE\n")
+            writer.flush()
+            return false
+        }
+        clearAuthFailure(remoteIp)
+        writer.write("$READY_LINE\n")
+        writer.flush()
+        return true
+    }
+
+    /**
+     * 旧协议首行 `AUTH|<完整令牌>`（没有 HELLO 的发送端）。
+     *
+     * 完整令牌只有本机知道，跨设备必然对不上 —— 这条路只为同机 / 旧版本回退保留，
+     * 真正的跨设备发送走 [performV2Handshake] 的配对码。
+     */
+    private fun verifyLegacyAuth(firstLine: String, remoteIp: String): Boolean {
+        val expected = accessToken
+        val supplied = firstLine.takeIf { it.startsWith(AUTH_PREFIX) }?.removePrefix(AUTH_PREFIX)
+        if (expected.isBlank() || supplied == null || !constantTimeEquals(supplied, expected)) {
+            noteAuthFailure(remoteIp, System.currentTimeMillis())
+            AppLogger.warn("TransferEngine", "拒绝接收：配对校验未通过（来源 $remoteIp）")
+            return false
+        }
+        clearAuthFailure(remoteIp)
+        return true
     }
 
     /**
@@ -693,20 +934,41 @@ class TransferEngine(
     }
 
     /**
-     * 同名文件自动追加 (1)、(2) 后缀
+     * 同名文件自动追加 (1)、(2) 后缀，并用**原子抢占**而不是 `exists()` 判断（P2-NEW-03）。
+     *
+     * 原实现是 check-then-act：先 `exists()` 再返回路径。4 个并发发送端同时发同名文件时，
+     * 两个连接都会看到「路径不存在」，随后写同一个文件 —— 落盘结果互相覆盖、长度错乱。
+     *
+     * `createNewFile()` 底层是 `O_CREAT|O_EXCL`，只有一个调用者能拿到该文件名，
+     * 其余的会拿到 `false` 并继续递增序号。同项目 `WebUploadServer.resolveUniqueFile`
+     * 已用同样方式修过同类问题（P1-21），此处是遗漏的第二份实现。
+     *
+     * 副作用是**创建了一个 0 字节文件**：这正是抢占成功的凭据，后续
+     * [receivePayload] 的 `FileOutputStream(outputFile)` 会复用同一个路径；
+     * 传输失败时由 `receivePayload` 的 `finally` 删除，不会留下空残片。
      */
     private fun resolveUniqueFile(file: File): File {
-        if (!file.exists()) return file
         val base = file.name.substringBeforeLast('.', file.name)
         val ext = if (file.name.contains('.')) "." + file.name.substringAfterLast('.') else ""
-        var counter = 1
+        var counter = 0
         while (true) {
-            val candidate = File(file.parentFile, "$base($counter)$ext")
-            if (!candidate.exists()) return candidate
-            counter++
+            val candidate = if (counter == 0) file else File(file.parentFile, "$base($counter)$ext")
+            // 只有抢占成功的那一方拿到路径；失败（已存在）就换下一个序号
+            if (runCatching { candidate.createNewFile() }.getOrDefault(false)) return candidate
+            if (++counter > AppConstants.MAX_NAME_COLLISION_ATTEMPTS) {
+                throw IllegalStateException("同名文件过多，无法分配落盘路径：${file.name}")
+            }
         }
     }
     
+    /**
+     * 供测试直接验证并发抢占语义（P2-NEW-03）。
+     *
+     * `resolveUniqueFile` 是私有的，而这个性质（多线程同时抢同一个名字必须拿到不同路径）
+     * 只有真并发才能测出来，绕不过去。
+     */
+    internal fun resolveUniqueFileForTest(file: File): File = resolveUniqueFile(file)
+
     /**
      * 取消正在发送的任务（关闭 Socket，使阻塞中的 write 立即抛异常退出）
      */
@@ -758,6 +1020,8 @@ class TransferEngine(
      * 协议：每个文件为 `FILE|<相对路径>|<字节数>\n` + 定长数据，全部发完关闭连接。
      * 接收端按声明长度精确读取，因此单文件场景与旧协议互相兼容。
      *
+     * 不带配对码的便捷入口；需要区分「配对码不对」与「连不上」时用 [sendFilesDetailed]。
+     *
      * @param taskId 任务 ID，用于 cancelSend() 断开连接；为空时自动生成
      * @param onProgress (进度 0..1, 瞬时速度 字节/秒, 已发送字节)
      */
@@ -766,33 +1030,59 @@ class TransferEngine(
         targetDevice: NetworkDevice,
         taskId: String = java.util.UUID.randomUUID().toString(),
         onProgress: (Float, Long, Long) -> Unit
-    ): Boolean {
+    ): Boolean = sendFilesDetailed(files, targetDevice, taskId, pairingCode = null, onProgress = onProgress) ==
+        SendOutcome.SENT
+
+    /** 带配对码的单文件发送，返回详细结果 */
+    suspend fun sendFileDetailed(
+        file: File,
+        targetDevice: NetworkDevice,
+        taskId: String = java.util.UUID.randomUUID().toString(),
+        pairingCode: String? = null,
+        onProgress: (Float, Long, Long) -> Unit
+    ): SendOutcome = sendFilesDetailed(
+        listOf(OutgoingFile(file, file.name)), targetDevice, taskId, pairingCode, onProgress
+    )
+
+    /**
+     * 带配对码的多文件发送，返回详细结果。
+     *
+     * @param pairingCode 用户在界面上输入的对方配对码；对端不要求配对时传 null 即可
+     */
+    suspend fun sendFilesDetailed(
+        files: List<OutgoingFile>,
+        targetDevice: NetworkDevice,
+        taskId: String = java.util.UUID.randomUUID().toString(),
+        pairingCode: String? = null,
+        onProgress: (Float, Long, Long) -> Unit
+    ): SendOutcome {
         var socket: Socket? = null
         var isCancelled = false
         val totalSize = files.sumOf { it.file.length() }
         val buffer = ByteArray(AppConstants.TRANSFER_BUFFER_SIZE)
 
         return try {
-            // 先建空 Socket 并登记，再做带超时的 connect：
-            // 1) `Socket(ip, port)` 没有连接超时，对端关机要等系统 SYN 重试（20~130s）才报错；
-            // 2) 先登记才能让「连接中」的取消生效 —— cancelSend 会关掉这个还没连上的 socket，
-            //    阻塞中的 connect 随即抛异常退出。
-            val s = Socket()
-            socket = s
-            activeSockets[taskId] = s
-            s.connect(InetSocketAddress(targetDevice.ipAddress, transferPort), AppConstants.SOCKET_CONNECT_TIMEOUT_MS)
-            // 优化：设置Socket缓冲区大小和TCP参数，提升传输性能
-            s.sendBufferSize = AppConstants.SOCKET_BUFFER_SIZE
-            s.receiveBufferSize = AppConstants.SOCKET_BUFFER_SIZE
-            s.tcpNoDelay = true  // 禁用Nagle算法，减少延迟
-
-            val outputStream = s.getOutputStream()
-            val writer = BufferedWriter(OutputStreamWriter(outputStream, Charsets.UTF_8))
-            // P1-09：与接收端同源的配对 token；为空时保持旧协议（兼容未启用认证的接收端）
-            if (accessToken.isNotBlank()) {
-                writer.write("AUTH|${accessToken}\n")
-                writer.flush()
+            val handshake = handshake(targetDevice, taskId, pairingCode)
+            val conn = when (handshake) {
+                is Handshake.Ready -> handshake.conn
+                Handshake.Cancelled -> return SendOutcome.CANCELLED
+                Handshake.PairingRequired -> {
+                    AppLogger.warn("TransferEngine", "对端要求配对码，本次发送未提供")
+                    return SendOutcome.PAIRING_REQUIRED
+                }
+                Handshake.PairingRejected -> {
+                    AppLogger.warn("TransferEngine", "配对码不符，对端拒绝接收")
+                    return SendOutcome.PAIRING_REJECTED
+                }
+                is Handshake.Failed -> {
+                    AppLogger.warn("TransferEngine", "发送文件失败: ${handshake.cause?.message}", handshake.cause)
+                    return SendOutcome.FAILED
+                }
             }
+            val s = conn.socket
+            socket = s
+            val writer = conn.writer
+            val outputStream = conn.output
 
             var totalBytes = 0L
             var lastSpeedUpdate = System.currentTimeMillis()
@@ -842,7 +1132,7 @@ class TransferEngine(
             if (isCancelled) {
                 AppLogger.debug("TransferEngine", "传输已取消: ${files.size} 个文件")
                 s.close()
-                return false
+                return SendOutcome.CANCELLED
             }
 
             // 确保所有数据都已发送
@@ -851,12 +1141,12 @@ class TransferEngine(
             s.close()
 
             AppLogger.info("TransferEngine", "发送完成: ${files.size} 个文件 ($totalBytes bytes)")
-            true
+            SendOutcome.SENT
 
         } catch (e: java.nio.channels.ClosedByInterruptException) {
             AppLogger.debug("TransferEngine", "传输被中断")
             closeQuietly(socket, "TransferEngine")
-            false
+            SendOutcome.CANCELLED
         } catch (e: CancellationException) {
             // 协程取消：正常流程，不打印堆栈
             closeQuietly(socket, "TransferEngine")
@@ -864,9 +1154,112 @@ class TransferEngine(
         } catch (e: Exception) {
             AppLogger.warn("TransferEngine", "发送文件失败: ${e.message}", e)
             closeQuietly(socket, "TransferEngine")
-            false
+            SendOutcome.FAILED
         } finally {
             activeSockets.remove(taskId)
         }
+    }
+
+    /** 握手成功后可以放心写文件的连接 */
+    private class SenderConnection(
+        val socket: Socket,
+        val writer: BufferedWriter,
+        val output: java.io.OutputStream,
+    )
+
+    private sealed interface Handshake {
+        class Ready(val conn: SenderConnection) : Handshake
+        object Cancelled : Handshake
+        object PairingRequired : Handshake
+        object PairingRejected : Handshake
+        class Failed(val cause: Throwable?) : Handshake
+    }
+
+    /**
+     * 建连 + v2 握手；对端不认 `HELLO|`（旧版本）时回退到旧的 `AUTH|<本机令牌>` 首行。
+     *
+     * 先建空 Socket 并登记再做带超时的 connect：
+     * 1) `Socket(ip, port)` 没有连接超时，对端关机要等系统 SYN 重试（20~130s）才报错；
+     * 2) 先登记才能让「连接中」的取消生效 —— cancelSend 会关掉这个还没连上的 socket，
+     *    阻塞中的 connect 随即抛异常退出。
+     */
+    private suspend fun handshake(
+        targetDevice: NetworkDevice,
+        taskId: String,
+        pairingCode: String?,
+    ): Handshake {
+        var socket: Socket? = null
+        return try {
+            var s = connect(targetDevice, taskId)
+            socket = s
+            if (!currentCoroutineContext().isActive) return Handshake.Cancelled
+
+            val writer = BufferedWriter(OutputStreamWriter(s.getOutputStream(), Charsets.UTF_8))
+            val reader = BufferedInputStream(s.getInputStream(), AppConstants.TRANSFER_BUFFER_SIZE)
+            s.soTimeout = AppConstants.TRANSFER_AUTH_TIMEOUT_MS
+            writer.write("$HELLO_PREFIX$localDeviceId|$localDeviceName\n")
+            writer.flush()
+
+            val reply = try {
+                readHeaderLine(reader)
+            } catch (e: java.net.SocketTimeoutException) {
+                // 对端活着但不回应：不是旧版本，别把它当成旧协议重连（那会绕过配对）
+                return Handshake.Failed(e)
+            } catch (e: Exception) {
+                null
+            }
+            if (reply == null) {
+                // 对端没有回应 HELLO 就断了 —— 旧版接收端。关掉重连，直接按旧协议开传。
+                // 旧协议里带本机令牌的 AUTH 行没有意义（旧接收端要么不认、要么会把它
+                // 当成非法文件头直接断开），所以这里什么都不写。
+                AppLogger.info("TransferEngine", "对端未响应 v2 握手，回退旧协议重连")
+                closeQuietly(s, "TransferEngine")
+                activeSockets.remove(taskId)
+                s = connect(targetDevice, taskId)
+                socket = s
+                val legacyWriter = BufferedWriter(OutputStreamWriter(s.getOutputStream(), Charsets.UTF_8))
+                s.soTimeout = 0
+                return Handshake.Ready(SenderConnection(s, legacyWriter, s.getOutputStream()))
+            }
+
+            if (reply.startsWith(CHALLENGE_PREFIX)) {
+                val nonce = reply.removePrefix(CHALLENGE_PREFIX)
+                val code = pairingCode?.trim().orEmpty()
+                if (code.isEmpty()) {
+                    closeQuietly(s, "TransferEngine")
+                    return Handshake.PairingRequired
+                }
+                writer.write("$AUTH_PREFIX${pairingResponse(code, nonce)}\n")
+                writer.flush()
+                val verdict = runCatching { readHeaderLine(reader) }.getOrNull()
+                if (verdict != READY_LINE) {
+                    closeQuietly(s, "TransferEngine")
+                    return Handshake.PairingRejected
+                }
+            } else if (reply != READY_LINE) {
+                closeQuietly(s, "TransferEngine")
+                return Handshake.Failed(null)
+            }
+
+            s.soTimeout = 0
+            Handshake.Ready(SenderConnection(s, writer, s.getOutputStream()))
+        } catch (e: CancellationException) {
+            closeQuietly(socket, "TransferEngine")
+            throw e
+        } catch (e: Exception) {
+            closeQuietly(socket, "TransferEngine")
+            Handshake.Failed(e)
+        }
+    }
+
+    private fun connect(targetDevice: NetworkDevice, taskId: String): Socket {
+        val s = Socket()
+        activeSockets[taskId] = s
+        s.connect(InetSocketAddress(targetDevice.ipAddress, transferPort), AppConstants.SOCKET_CONNECT_TIMEOUT_MS)
+        // 优化：设置Socket缓冲区大小和TCP参数，提升传输性能
+        s.sendBufferSize = AppConstants.SOCKET_BUFFER_SIZE
+        s.receiveBufferSize = AppConstants.SOCKET_BUFFER_SIZE
+        s.tcpNoDelay = true  // 禁用Nagle算法，减少延迟
+        return s
     }
 }

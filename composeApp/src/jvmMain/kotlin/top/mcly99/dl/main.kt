@@ -58,6 +58,32 @@ private fun initSwingFonts() {
 /** 退出流程已开始：此时未捕获异常只写日志，不再弹原生错误框（对齐上游 1.3.4） */
 private val shuttingDown = AtomicBoolean(false)
 
+/** 退出请求是否已发出：三个入口（托盘 / 关窗口 / 更新安装）共用，保证只走一次 */
+private val exitRequested = AtomicBoolean(false)
+
+/**
+ * 退出看门狗：到点直接 `halt`，跳过 shutdown hook。
+ *
+ * `exitApplication()` 只让 Compose 关窗口收尾；真正让 JVM 结束的是它末尾的
+ * `exitProcess`，而那一步会等所有 shutdown hook 跑完 —— JCEF 的 `dispose()`、
+ * 残留的 AWT 资源或托盘图标只要有一个卡住，进程就会一直挂着，表现为
+ * 「窗口没了、托盘图标还在、任务管理器里还有一个进程」。这里给一个硬上限：
+ * 用户点了退出，就一定全退。
+ */
+private fun startExitWatchdog() {
+    val watchdog = Thread({
+        try {
+            Thread.sleep(AppConstants.EXIT_FORCE_HALT_DELAY_MS)
+        } catch (_: InterruptedException) {
+            return@Thread
+        }
+        AppLogger.warn("Main", "退出超时，强制结束进程")
+        Runtime.getRuntime().halt(0)
+    }, "Exit-Watchdog")
+    watchdog.isDaemon = true
+    watchdog.start()
+}
+
 /** 单实例锁的获取结果 */
 private sealed interface InstanceLock {
     class Acquired(val channel: FileChannel) : InstanceLock
@@ -235,6 +261,24 @@ private fun runUi() {
         // 窗口引用供托盘唤起使用：`onShow` 定义在 Window 之外，拿不到 `window`
         var appWindow by remember { mutableStateOf<java.awt.Window?>(null) }
 
+        /**
+         * 唯一的退出入口：托盘「退出」、关窗口（未开「关闭即最小化」）、更新后启动安装器
+         * 三条路径都走这里。
+         *
+         * 做三件事：真正把托盘图标从 SystemTray 摘掉（否则图标会一直留在右下角）、
+         * 让 Compose 正常收尾（触发 ViewModel 的落盘与停服务）、挂一个看门狗兜底
+         * （JCEF / AWT 卡住时也保证进程真的消失）。
+         */
+        val quit: () -> Unit = {
+            if (exitRequested.compareAndSet(false, true)) {
+                shuttingDown.set(true)
+                runCatching { TrayHelper.remove() }
+                    .onFailure { AppLogger.warn("Main", "移除托盘图标失败: ${it.message}", it) }
+                startExitWatchdog()
+                exitApplication()
+            }
+        }
+
         LaunchedEffect(Unit) {
             try {
                 // 在协程里读托盘图标：TrayHelper 内部不再 runBlocking（v4-P3-1）
@@ -248,7 +292,7 @@ private fun runUi() {
                         // 下面那个 LaunchedEffect 不会重跑，只能在这里处理（P1-14）。
                         raiseWindow(appWindow)
                     },
-                    onExit = ::exitApplication,
+                    onExit = quit,
                     showWindowLabel = strings.trayShowWindow,
                     exitLabel = strings.trayExit,
                     tooltip = strings.trayTooltip,
@@ -283,10 +327,7 @@ private fun runUi() {
                 if (minimizeToTray && trayReady) {
                     windowVisible = false
                 } else {
-                    try {
-                        TrayHelper.remove()
-                    } catch (_: Exception) {}
-                    exitApplication()
+                    quit()
                 }
             },
             title = strings.windowTitle,
@@ -299,7 +340,7 @@ private fun runUi() {
             window.minimumSize = Dimension(900, 700)
             AppNew(
                 onMinimizeToTrayChange = { minimizeToTray = it },
-                onExit = { exitApplication() },
+                onExit = quit,
                 onLanguageChange = { language = it },
                 onNotification = { title, message ->
                     try {

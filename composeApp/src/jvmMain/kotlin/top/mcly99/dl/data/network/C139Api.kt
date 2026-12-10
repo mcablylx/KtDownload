@@ -145,7 +145,9 @@ class C139Api(
         val respJson = sharePostAnonymous(C139Constants.SHARE_GENERAL_URL, plain)
         val resultCode = respJson.optString("resultCode")
         if (resultCode.isNotBlank() && resultCode != "0") return@withContext null
-        if (!respJson.optBoolean("success", true)) return@withContext null
+        // P1-NEW-03：success 必须显式为 true。缺省 true 会让「字段缺失的错误响应」被判成功，
+        // 配合上面 resultCode 为空的情况，data 为 null 时只能静默返回 null。
+        if (!respJson.optBoolean("success", false)) return@withContext null
         val data = respJson.optJSONObject("data")
             ?.optJSONObject("getOutLinkGeneralResp") ?: return@withContext null
         val array = data.optJSONArray("outLinkGeneral") ?: return@withContext null
@@ -166,7 +168,8 @@ class C139Api(
         val respJson = sharePostAnonymous(C139Constants.SHARE_GENERAL_URL, plain)
         val resultCode = respJson.optString("resultCode")
         if (resultCode.isNotBlank() && resultCode != "0") return@withContext null
-        if (!respJson.optBoolean("success", true)) return@withContext null
+        // P1-NEW-03：success 必须显式为 true（见 getOutLinkTitle 同处说明）
+        if (!respJson.optBoolean("success", false)) return@withContext null
         val data = respJson.optJSONObject("data")
             ?.optJSONObject("getOutLinkGeneralResp") ?: return@withContext null
         val array = data.optJSONArray("outLinkGeneral") ?: return@withContext null
@@ -208,7 +211,7 @@ class C139Api(
         if (resultCode.isNotBlank() && resultCode != "0") {
             throw IllegalStateException(respJson.optString("desc").ifBlank { "获取文件列表失败（$resultCode）" })
         }
-        if (!respJson.optBoolean("success", true)) {
+        if (!respJson.optBoolean("success", false)) {
             throw IllegalStateException(respJson.optString("desc").ifBlank { "获取文件列表失败" })
         }
         val data = respJson.optJSONObject("data") ?: return@withContext emptyList()
@@ -276,7 +279,7 @@ class C139Api(
         if (resultCode.isNotBlank() && resultCode != "0") {
             throw IllegalStateException(respJson.optString("desc").ifBlank { "获取下载链接失败（$resultCode）" })
         }
-        if (!respJson.optBoolean("success", true)) {
+        if (!respJson.optBoolean("success", false)) {
             throw IllegalStateException(respJson.optString("desc").ifBlank { "获取下载链接失败" })
         }
         val data = respJson.optJSONObject("data") ?: return@withContext null
@@ -509,6 +512,8 @@ class C139Api(
         val plain = JSONObject().put("getOutLinkReq", getOutLinkReq).toString()
         val resp = cloudPost(C139Constants.OUTLINK_CREATE_URL, plain, authorization, cookie, needSkey = true)
         // 分享接口成功码为 "0"
+        // 注：这里保留 success 缺省 true —— 紧跟的 `code != "0"` 是第二道门禁，
+        // 字段缺失的响应过不了它，不构成 P1-NEW-03 描述的静默成功。
         if (!resp.optBoolean("success", true) || resp.optString("code") != "0") {
             throw IllegalStateException(resp.optString("message").ifBlank { "创建分享失败" })
         }
@@ -693,6 +698,8 @@ class C139Api(
     /** 管理接口成功判定：success==true 且 code ∈ {"0000","0"} */
     private fun checkCloud(json: JSONObject, fallback: String) {
         val code = json.optString("code")
+        // 注：success 缺省 true 在这里安全 —— `code` 必须精确命中 "0000"/"0" 才算成功，
+        // 字段缺失的响应过不了第二道门禁。
         if (json.optBoolean("success", true) && (code == "0000" || code == "0")) return
         val msg = json.optString("message").ifBlank { fallback }
         throw IllegalStateException("$msg（code=$code）")
@@ -722,9 +729,9 @@ class C139Api(
             .post(encrypted.toRequestBody(jsonMediaType))
             .build()
         val response = client.newCall(request).execute()
+        val code = response.code
         val body = response.use { it.body?.string() ?: throw IllegalStateException("请求失败：响应为空") }
-        // 响应体应为加密 base64（§14）；网关透传明文时兜底
-        return runCatching { JSONObject(decryptBody(body)) }.getOrElse { JSONObject(body) }
+        return decodeShareResponse(body, code, "匿名接口")
     }
 
     /**
@@ -749,9 +756,46 @@ class C139Api(
             .post(encrypted.toRequestBody(jsonMediaType))
             .build()
         val response = client.newCall(request).execute()
+        val code = response.code
         val body = response.use { it.body?.string() ?: throw IllegalStateException("请求失败：响应为空") }
-        // 响应体应为加密 base64（§14）；网关透传明文时兜底
-        return runCatching { JSONObject(decryptBody(body)) }.getOrElse { JSONObject(body) }
+        return decodeShareResponse(body, code, "分享接口")
+    }
+
+    /**
+     * 统一解码分享接口响应（P1-NEW-03 / P3-NEW-05）。
+     *
+     * 两条纪律，缺一不可：
+     *
+     * 1. **先判 HTTP 状态码**。此前两个 `sharePost*` 完全不看状态码，429 限流页 / 502 网关错误页
+     *    会一路走到业务判定 —— 叠加 `optBoolean("success", true)` 缺省 true，一个恰好是合法 JSON 的
+     *    错误页会被判成成功，`data` 为 null，各方法静默返回 null，用户只看到「获取下载链接失败」。
+     *    现在非 2xx 直接抛带状态码的异常，限流与鉴权失败能分开排查。
+     *
+     * 2. **区分解密失败与明文透传**。此前 `runCatching { decryptBody(body) }.getOrElse { JSONObject(body) }`
+     *    把两者混为一谈：密钥不对、网关异常、响应被截断都会退回「按明文解析」，得到一个无意义的
+     *    `JSONObject`，真实原因丢失。现在只在**响应确实长得像明文 JSON**时才走明文路径，
+     *    否则把解密异常原样抛出。
+     *
+     * @param body 响应体原文
+     * @param code HTTP 状态码
+     * @param label 用于错误文案的接口名
+     */
+    private fun decodeShareResponse(body: String, code: Int, label: String): JSONObject {
+        if (code !in 200..299) {
+            throw IllegalStateException("139 $label 请求失败：HTTP $code")
+        }
+        val trimmed = body.trim()
+        if (trimmed.startsWith("{")) {
+            // 网关明文透传（§14 兼容路径）：本来就是 JSON，直接用
+            return runCatching { JSONObject(trimmed) }
+                .getOrElse { throw IllegalStateException("139 $label 响应解析失败（明文路径）", it) }
+        }
+        // 其余情况按加密响应处理；解密失败要让原因浮出来，不能静默退化成空 JSON
+        val plain = runCatching { decryptBody(trimmed) }.getOrElse {
+            throw IllegalStateException("139 $label 响应解密失败（HTTP $code）", it)
+        }
+        return runCatching { JSONObject(plain) }
+            .getOrElse { throw IllegalStateException("139 $label 响应解析失败（解密后非 JSON）", it) }
     }
 
 }

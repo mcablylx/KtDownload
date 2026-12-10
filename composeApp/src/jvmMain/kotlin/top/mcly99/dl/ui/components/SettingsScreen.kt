@@ -102,6 +102,7 @@ import top.mcly99.dl.theme.FlowDownColors
 import top.mcly99.dl.theme.FlowDownTheme
 import top.mcly99.dl.theme.Strings
 import top.mcly99.dl.theme.dataToolsStrings
+import top.mcly99.dl.theme.lanTokenStrings
 import top.mcly99.dl.theme.multiAccountStrings
 import top.mcly99.dl.theme.networkStrings
 import top.mcly99.dl.theme.shutdownStrings
@@ -137,6 +138,7 @@ fun SettingsScreen(
     val sd = shutdownStrings(settings.language)
     val dt = dataToolsStrings(settings.language)
     val u = updateStrings(settings.language)
+    val lt = lanTokenStrings(settings.language)
     var showLicenses by remember { mutableStateOf(false) }
 
     // ffmpeg 探测会启动子进程，放到 IO 线程，避免打开设置页时卡顿
@@ -501,6 +503,20 @@ fun SettingsScreen(
                             }
                         },
                         modifier = Modifier.width(128.dp),
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
+                // 关闭后局域网内任何设备都能直接打开上传页，所以必须同时给出风险提示，
+                // 不能只留一个「看起来只是少复制一段地址」的开关
+                SwitchRow(lt.title, lt.desc, settings.lanRequireToken) {
+                    onUpdate(settings.copy(lanRequireToken = it))
+                }
+                if (!settings.lanRequireToken) {
+                    Text(
+                        lt.risk,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = FlowDownColors.Warning,
+                        modifier = Modifier.padding(top = 8.dp),
                     )
                 }
                 Spacer(Modifier.height(12.dp))

@@ -67,6 +67,37 @@ class SensitiveTextRedactorTest {
     }
 
     @Test
+    fun user_id_and_email_identifiers_are_redacted() {
+        // P3-NEW-02：前一轮验证发现 userId / user_id / email / login_name / user_name
+        // 不含任何既有词根，原样落盘后随诊断包分发
+        val out = SensitiveTextRedactor.redact(
+            """{"userId":"U-1001","user_id":"U-1002","email":"a@b.com",""" +
+                """"login_name":"13800138000","user_name":"bob"}""",
+        )
+        listOf("U-1001", "U-1002", "a@b.com", "13800138000", "bob").forEach {
+            assertFalse(out.contains(it), "用户标识必须脱敏: $it（实际输出：$out）")
+        }
+    }
+
+    @Test
+    fun business_fields_are_not_mistaken_for_identifiers() {
+        // P3-NEW-02 的反向保护：补词表最容易误伤业务字段，这里钉住一批必须原样保留的键
+        val keys = listOf(
+            "name", "fileName", "file_name", "size", "totalSize", "type", "id", "fid",
+            "linkId", "status", "code", "msg", "data", "url", "path", "idx", "count",
+            "pageSize", "timestamp", "user", "isdir", "hash",
+        )
+        keys.forEach { key ->
+            val input = """{"$key":"KEEP-ME"}"""
+            assertEquals(
+                input,
+                SensitiveTextRedactor.redact(input),
+                "业务字段 '$key' 被误判为敏感标识，不该脱敏",
+            )
+        }
+    }
+
+    @Test
     fun redact_url_keeps_scheme_host_and_path() {
         assertEquals("https://a.b/c", SensitiveTextRedactor.redactUrl("https://a.b/c"))
         assertEquals("https://a.b/c?<redacted>", SensitiveTextRedactor.redactUrl("https://a.b/c?x=1"))

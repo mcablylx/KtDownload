@@ -234,7 +234,9 @@ fun AppNew(
                                     webServerPort = viewModel.transfer.webServerPort,
                                     discoveryRunning = viewModel.transfer.discoveryRunning,
                                     fileServerRunning = viewModel.transfer.fileServerRunning,
+                                    localPairingCode = viewModel.transfer.pairingCode,
                                     extra = viewModel.transferExtra,
+                                    lanToken = viewModel.transfer.lanStrings,
                                     modifier = Modifier.fillMaxSize(),
                                 )
 

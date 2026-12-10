@@ -90,7 +90,7 @@ class DownloadEngineChunkPlanTest {
     fun a_snapshot_with_another_length_is_discarded_before_resuming() {
         val target = tempDir.resolve("stale-length.bin")
         // 长度对不上的段表：若被信任，续传会从错误游标开始，而最终长度又恰好对得上
-        segmentPlanFile(target).writeText("ktdl-segments/1\n999999|~\n0-100000-50000\n")
+        segmentPlanFile(target).writeText("ktdl-segments/2\n999999|~|0\n0-100000-50000\n")
         partialDownloadFile(target).writeBytes(ByteArray(8 * 1024) { 0x5A.toByte() })
 
         val task = awaitTerminal(startTask(target))
@@ -103,16 +103,65 @@ class DownloadEngineChunkPlanTest {
     fun a_trustworthy_snapshot_resumes_instead_of_redownloading() {
         val target = tempDir.resolve("resume-ok.bin")
         val half = data.size / 2
-        // 前半段已经正确落盘，快照声明从 half 接着下 —— 这是「暂停后继续」在磁盘上的样子
+        // 前半段已经正确落盘，快照声明从 half 接着下 —— 这是「暂停后继续」在磁盘上的样子。
+        // doneBytes 必须与「未完成段 remaining 之和」互补（done + Σremaining == totalSize），
+        // 否则 P2-NEW-01 的守恒校验会把它当不可信快照丢掉，白白重下整份。
         partialDownloadFile(target).writeBytes(data.copyOf(half))
         segmentPlanFile(target).writeText(
-            "ktdl-segments/1\n${data.size}|~\n$half-${data.size - 1}-$half\n",
+            "ktdl-segments/2\n${data.size}|~|$half\n$half-${data.size - 1}-$half\n",
         )
 
         val task = awaitTerminal(startTask(target))
 
         assertEquals(DownloadStatus.COMPLETED, task.status, task.errorMessage)
         assertContentEquals(data, target.readBytes())
+    }
+
+    /**
+     * P2-NEW-01：快照丢一行时必须整份丢弃重下，而不是交付带空洞的文件。
+     *
+     * 修复前 `isSelfConsistent` 只查重叠/越界，丢一行会让 `done` 虚高、
+     * 下完剩下的段后 `totalDone() == totalSize` 恰好成立，长度校验通过 ——
+     * 结果是一个中间全零、长度正确的文件，不报任何错。
+     */
+    @Test
+    fun a_snapshot_missing_a_segment_row_is_discarded_instead_of_yielding_a_holed_file() {
+        val target = tempDir.resolve("missing-row.bin")
+        val quarter = data.size / 4
+        // 真实状态：4 段，前 1 段已下完（done = quarter），后 3 段未下
+        val complete = "ktdl-segments/2\n${data.size}|~|$quarter\n" +
+            "$quarter-${2 * quarter - 1}-$quarter\n" +
+            "${2 * quarter}-${3 * quarter - 1}-${2 * quarter}\n" +
+            "${3 * quarter}-${data.size - 1}-${3 * quarter}\n"
+        // 丢掉中间那一行（模拟写盘被截断 / 磁盘满）
+        val truncated = "ktdl-segments/2\n${data.size}|~|$quarter\n" +
+            "$quarter-${2 * quarter - 1}-$quarter\n" +
+            "${3 * quarter}-${data.size - 1}-${3 * quarter}\n"
+        // 对照组：完整快照必须能续传，证明下面「内容正确」不是因为快照一律被丢
+        val okTarget = tempDir.resolve("complete-rows.bin")
+        segmentPlanFile(okTarget).writeText(complete)
+        partialDownloadFile(okTarget).writeBytes(
+            data.copyOf(quarter) + ByteArray(data.size - quarter),
+        )
+        val okTask = awaitTerminal(startTask(okTarget))
+        assertEquals(DownloadStatus.COMPLETED, okTask.status, okTask.errorMessage)
+        assertContentEquals(data, okTarget.readBytes(), "完整快照应当续传并交付正确内容")
+
+        segmentPlanFile(target).writeText(truncated)
+        // 预置 .part：前 quarter 字节正确，其余留零 —— 若快照被误信就会直接交付
+        partialDownloadFile(target).writeBytes(
+            data.copyOf(quarter) + ByteArray(data.size - quarter),
+        )
+
+        val task = awaitTerminal(startTask(target))
+
+        assertEquals(DownloadStatus.COMPLETED, task.status, task.errorMessage)
+        // 关键断言：内容必须逐字节等于源数据。若快照被误信，第 2 段区间会留着全零空洞。
+        assertContentEquals(
+            data,
+            target.readBytes(),
+            "丢行的快照必须整份丢弃重下，不能交付带全零空洞的文件",
+        )
     }
 
     private fun startTask(target: File): String = engine.addTask(

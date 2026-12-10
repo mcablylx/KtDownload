@@ -28,7 +28,7 @@ import java.util.concurrent.TimeUnit
  */
 object HttpClients {
 
-    /** 下载客户端排队 Call 上限：分片下载走同步 call.execute()，真实并发受 DownloadManager 的在飞上限约束 */
+    /** 下载客户端排队 Call 上限：分片下载走同步 call.execute()，真实并发由 DownloadEngine 的 worker 池决定 */
     private const val MAX_QUEUED_CALLS = 64
     private const val DIRECT_KEY = "DIRECT"
 
@@ -95,11 +95,34 @@ object HttpClients {
         }
     }
 
+    /**
+     * 让已缓存的客户端失效并**回收它们的连接池与线程池**（P2-NEW-06）。
+     *
+     * 原实现只把缓存置 null，旧 `OkHttpClient` 的空闲连接（下载客户端配了
+     * `keepAliveDuration = 1 分钟`）与 Dispatcher 线程要等 GC 才回收。用户在设置页
+     * 反复切换代理模式 / HTTP2 开关时，每次都会泄漏一组连接池 + 线程。
+     *
+     * `evictAll()` 会关掉空闲连接；正在飞行的 Call 不受影响（它们仍持有自己的连接），
+     * 它们的连接在 Call 结束后随连接池一起被回收。
+     */
     private fun invalidateClients() {
+        apiCache?.let { retire(it) }
+        downloadCache?.let { retire(it) }
         apiCache = null
         downloadCache = null
         apiProxyKey = DIRECT_KEY
         downloadProxyKey = DIRECT_KEY
+    }
+
+    /**
+     * 回收一个不再使用的客户端。
+     *
+     * 只做「清空闲连接」，**不调 `dispatcher.executorService.shutdown()`**：
+     * 正在执行的 Call 还需要它的线程，shutdown 会让它们中途失败。
+     * 空闲连接清掉后，剩余资源随最后一个 Call 结束与 GC 自然释放。
+     */
+    private fun retire(client: OkHttpClient) {
+        runCatching { client.connectionPool.evictAll() }
     }
 
     /** 当前应当生效的代理；探测逻辑抛异常时按直连处理，不影响下载主流程 */
@@ -165,7 +188,7 @@ object HttpClients {
     private fun buildDownload(configuredProxy: Proxy?): OkHttpClient {
         val dispatcher = Dispatcher().apply {
             // 排队 Call 上限：分片下载走同步 call.execute()，根本不经过这个队列 —— 真实并发由
-            // DownloadManager 的 inflightLimiter 与 chunkIoDispatcher 决定
+            // DownloadEngine 的 worker 数（min(线程数, 主机上限, 剩余段数)）决定
             maxRequests = MAX_QUEUED_CALLS
             maxRequestsPerHost = MAX_QUEUED_CALLS
         }

@@ -1610,8 +1610,19 @@ class DownloadEngine(
                         "分段下载结束后字节数不符: ${table.totalDone()} != $totalSize",
                     )
                 }
-                // 改名之后文件就是成品了，必须先把脏页刷出去
-                runCatching { channel.force(false) }
+                // 改名之后文件就是成品了，必须先把脏页刷出去。
+                //
+                // P3-NEW-03：这里不能 `runCatching` 吞掉失败。force 失败意味着数据可能还在
+                // page cache 里，紧接着改名交付的就是一份「长度正确但内容未落盘」的文件 ——
+                // 用户看到下载成功，打开却是坏的。宁可在最后一步失败重来，也不能静默交付。
+                try {
+                    channel.force(false)
+                } catch (e: IOException) {
+                    throw IllegalStateException(
+                        "落盘校验失败：数据未能写入磁盘（${e.message}），已放弃交付以免得到损坏文件",
+                        e,
+                    )
+                }
                 closeQuietly(channel, "DownloadEngine")
                 taskFiles[taskId]?.remove(channel)
 
@@ -1714,7 +1725,15 @@ class DownloadEngine(
             // 写入的游标推进也放在 diskDispatcher 内（见 transferSegment），所以同一域内
             // 的 force → save 之间不会有写入插队，快照游标严格对应已落盘字节。
             withContext(diskDispatcher) {
-                runCatching { channel.force(false) }
+                // P3-NEW-03：快照路径的 force 失败**不能中断下载**（用户已经下了一半），
+                // 但也不能静默吞掉 —— 失败意味着这份快照记的游标可能领先于真正落盘的字节，
+                // 续传会拿到错位的数据。至少留一条 warn 供排查。
+                runCatching { channel.force(false) }.onFailure {
+                    AppLogger.warn(
+                        "DownloadEngine",
+                        "周期快照前刷盘失败，这份快照的游标可能领先于已落盘字节: ${it.message}",
+                    )
+                }
                 store.save(table)
             }
         }
@@ -1742,6 +1761,9 @@ class DownloadEngine(
                                         taskId, workerId, sources, segment, channel, table,
                                         totalSize, ifRange, linkSampler, bestConnectionRate,
                                         activeWorkers, receivingConnections,
+                                        // P1-NEW-01：快照能力必须传进段下载内部，否则快照间隔
+                                        // 会退化成「一个段下完的时间」（见 persistIfDue 注释）。
+                                        ::persistIfDue,
                                     )
                                     table.release(segment)
                                 } catch (e: SlowConnectionShed) {
@@ -1820,7 +1842,13 @@ class DownloadEngine(
             // `withContext(diskDispatcher)` 一进去就会抛 CancellationException，
             // 快照直接丢掉 —— 现象就是「暂停后继续，进度从 0 重来」。
             withContext(NonCancellable + diskDispatcher) {
-                runCatching { channel.force(false) }
+                // P3-NEW-03：同周期快照路径 —— 失败不中断，但必须留痕
+                runCatching { channel.force(false) }.onFailure {
+                    AppLogger.warn(
+                        "DownloadEngine",
+                        "暂停/取消收尾时刷盘失败，快照游标可能领先于已落盘字节: ${it.message}",
+                    )
+                }
                 store.save(table)
             }
         }
@@ -1851,6 +1879,13 @@ class DownloadEngine(
         bestConnectionRate: AtomicLong,
         activeWorkers: AtomicInteger,
         receivingConnections: AtomicInteger,
+        /**
+         * P1-NEW-01：段下载途中的周期快照钩子（内部已按 PERSIST_INTERVAL_MS 节流 + CAS 抢独占）。
+         *
+         * 段可能很大（默认 4 MiB 起步，8 线程下 4 GiB 文件每段 512 MiB），只在段完成时落快照
+         * 意味着慢速下载时几分钟都不落盘，崩溃最多白下整段。传进来由写盘循环按节流触发。
+         */
+        persistIfDue: suspend () -> Unit,
     ) {
         if (segment.finished) return
         // 按段起点取模，稳定地把不同段分散到不同源；单源任务恒为 0，行为与改动前一致。
@@ -1870,7 +1905,7 @@ class DownloadEngine(
                 transferSegment(
                     taskId, workerId, url, auth, segment, channel, table,
                     expectedTotal, ifRange, linkSampler, bestConnectionRate,
-                    activeWorkers, receivingConnections,
+                    activeWorkers, receivingConnections, persistIfDue,
                 )
                 if (!segment.finished) {
                     throw IllegalStateException(
@@ -1929,6 +1964,8 @@ class DownloadEngine(
         bestConnectionRate: AtomicLong,
         activeWorkers: AtomicInteger,
         receivingConnections: AtomicInteger,
+        /** P1-NEW-01：段下载途中的周期快照钩子，见 [downloadSegment] 的同名参数 */
+        persistIfDue: suspend () -> Unit,
     ) {
         if (segment.finished) return
         val connStart = segment.cursor
@@ -2051,6 +2088,17 @@ class DownloadEngine(
                     // 全局写耗时：慢连接判据靠它区分「网络慢」与「盘慢」（后者不该剔除）
                     writeStats.record(elapsedWrite)
                     bytesThisConnection += written
+
+                    // P1-NEW-01：周期快照必须发生在**写盘循环内部**。
+                    //
+                    // 此前快照只在段完成后落一次，段一大（4 GiB / 8 线程 → 每段 512 MiB）
+                    // 就等于几分钟不落盘，崩溃或强杀最多白下整段。这里按
+                    // PERSIST_INTERVAL_MS（500 ms）节流：persistIfDue 内部先做时间窗判断
+                    // 再 CAS 抢独占，8 条连接里只有一条真正 force + save，其余直接返回。
+                    //
+                    // 放在写完之后而不是写之前：快照记的是「已落盘到哪」，刚写完的这批
+                    // 字节正是最该被记下来的进度。
+                    persistIfDue()
 
                     val now = System.currentTimeMillis()
                     if (now - lastEmit >= AppConstants.IO_POLL_MS) {

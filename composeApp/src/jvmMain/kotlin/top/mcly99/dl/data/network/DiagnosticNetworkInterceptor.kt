@@ -82,8 +82,9 @@ class DiagnosticNetworkInterceptor : Interceptor {
         if (length < 0 || length > MAX_CAPTURED_BODY) return "（$length 字节，未记录内容）"
         return runCatching {
             val tee = TeeRequestBody(body)
-            // 立刻走一遍 writeTo 把内容抓进内存（同一次请求里 OkHttp 还会再调一次，用的是缓存副本）
-            tee.writeTo(Buffer())
+            // P3-NEW-01：只抓不转发。抓完这份之后 OkHttp 真正发请求时走 writeTo，
+            // 那条路径不再抓取 —— 请求体只被序列化一遍。
+            tee.captureInto()
             redactSensitiveBody(tee.captured())
         }.getOrNull()
     }
@@ -98,10 +99,15 @@ class DiagnosticNetworkInterceptor : Interceptor {
     internal fun redactSensitiveBody(text: String): String = SensitiveTextRedactor.redact(text)
 
     /**
-     * 把真实请求体复制一份到内存的包装体。
+     * 只抓取内容、**不转发**的请求体包装（P3-NEW-01）。
      *
-     * OkHttp 在 `writeTo` 里才真正产出内容，所以这里「抓一份 + 原样转发」：
-     * 抓到的是**同一份字节**，对服务端零影响；`contentLength`/`contentType` 原样透传。
+     * 原实现在 `writeTo` 里同时做「抓一份」和「转发」，于是每个请求体被序列化**两遍**：
+     * `captureRequestBody` 先调一次 `writeTo(Buffer())` 抓内容，OkHttp 真正发请求时又调一次
+     * `writeTo(sink)`，两次都会执行 `delegate.writeTo(copy)`。不影响正确性（`captured()`
+     * 已先取走），但大上传时 CPU 与内存翻倍。
+     *
+     * 现在拆成两个动作：`captureRequestBody` 用 `captureInto()` 只抓不转发，
+     * 真正发请求时走 `writeTo(sink)` 直接转发、不再抓取 —— 每次请求只序列化一遍。
      */
     private class TeeRequestBody(private val delegate: okhttp3.RequestBody) : okhttp3.RequestBody() {
         private val buffer = Buffer()
@@ -110,11 +116,14 @@ class DiagnosticNetworkInterceptor : Interceptor {
 
         override fun contentLength(): Long = delegate.contentLength()
 
+        /** 真正发请求时走这里：只转发，不抓取 */
         override fun writeTo(sink: BufferedSink) {
-            val copy = Buffer()
-            delegate.writeTo(copy)
-            buffer.writeAll(copy.copy())
-            sink.writeAll(copy)
+            delegate.writeTo(sink)
+        }
+
+        /** 诊断抓取时走这里：只抓一份到内存，不转发 */
+        fun captureInto() {
+            delegate.writeTo(buffer)
         }
 
         fun captured(): String = buffer.copy().readUtf8().take(BODY_LIMIT)

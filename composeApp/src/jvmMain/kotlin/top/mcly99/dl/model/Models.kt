@@ -88,6 +88,8 @@ data class UiDevice(
     val type: DeviceType,
     val online: Boolean,
     val lastSeenEpochMs: Long,
+    /** 对方接收文件是否要求配对码；为 true 时点「发送」要先弹配对码输入框 */
+    val requiresPairing: Boolean = false,
 )
 
 data class UiTransfer(
@@ -162,6 +164,14 @@ data class AppSettings(
     val lanServerEnabled: Boolean = true,
     val lanServerPort: Int = 8080,
     val lanDiscoveryEnabled: Boolean = true,
+    /**
+     * 网页上传是否要求访问令牌，默认开（保持 P1-09 / P2-18 的安全默认）。
+     *
+     * 开启时浏览器必须先用 `http://ip:port/session?token=xxx` 换会话 Cookie；
+     * 关闭后局域网内任何设备直接 `http://ip:port/` 就能打开上传页并写文件。
+     * 只影响浏览器这条链路，9877 的自动配对不受影响。
+     */
+    val lanRequireToken: Boolean = true,
     /** HLS 合成成功后保留 `*.hls` 分片目录，默认清理 */
     val keepHlsSegments: Boolean = false,
     /**

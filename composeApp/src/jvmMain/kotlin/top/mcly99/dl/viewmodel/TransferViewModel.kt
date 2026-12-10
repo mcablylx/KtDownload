@@ -3,6 +3,7 @@ package top.mcly99.dl.viewmodel
 import androidx.compose.runtime.*
 import kotlinx.coroutines.*
 import top.mcly99.dl.engine.TransferEngine
+import top.mcly99.dl.engine.SendOutcome
 import top.mcly99.dl.engine.WebPortOutcome
 import top.mcly99.dl.engine.WebUploadServer
 import top.mcly99.dl.model.NetworkDevice
@@ -12,6 +13,8 @@ import top.mcly99.dl.model.TransferTask
 import top.mcly99.dl.model.keepingUnfinished
 import top.mcly99.dl.model.trimmedTo
 import top.mcly99.dl.theme.UiStrings
+import top.mcly99.dl.theme.LanTokenStrings
+import top.mcly99.dl.theme.lanTokenStrings
 import top.mcly99.dl.theme.zhCN
 import top.mcly99.dl.utils.AppConstants
 import top.mcly99.dl.utils.AppLogger
@@ -65,7 +68,7 @@ class TransferViewModel {
     private val webServer = WebUploadServer()
 
     private val engine = TransferEngine().apply {
-        // 9877 接收与 8080 网页上传共用同一枚 token；发送端 sendFiles 会自动带 AUTH| 首行
+        // 9877 接收与 8080 网页上传共用同一枚 token（旧协议回退用）；跨设备发送走配对码
         accessToken = webServer.accessToken
     }
     init {
@@ -120,7 +123,12 @@ class TransferViewModel {
         set(value) {
             field = value
             webServer.strings = value
+            lanStrings = lanTokenStrings(value.language)
         }
+
+    /** 配对码 / 令牌开关文案（不在 [UiStrings] 里，理由见 [LanTokenStrings]） */
+    var lanStrings: LanTokenStrings by mutableStateOf(lanTokenStrings("zh-CN"))
+        private set
 
     init {
         webServer.onFileReceived = { file ->
@@ -223,6 +231,26 @@ class TransferViewModel {
         if (!enabled) devices = emptyList()
     }
 
+    /**
+     * 局域网访问控制开关（对应设置里的「需要访问令牌」）。
+     *
+     * 同时管两条链路：
+     * - 网页上传（8080）：关闭后直接 `http://ip:port/` 就能打开上传页；
+     * - 局域网发文件（9877）：关闭后同网段任何设备都能直接发文件进来。
+     *
+     * 开启时接收端会换一枚新的 6 位配对码（关闭期间旧码已经随广播敞出去了）。
+     */
+    fun setLanRequireToken(required: Boolean) {
+        webServer.applyRequireToken(required)
+        engine.applyRequirePairing(required)
+        pairingCode = engine.pairingCode
+        webServerUrl = if (webServerRunning) webServer.accessUrl() else ""
+    }
+
+    /** 本机接收配对码（开启配对时才有值），供界面展示给要发文件过来的人 */
+    var pairingCode by mutableStateOf("")
+        private set
+
     fun setWebServerEnabled(enabled: Boolean, port: Int) {
         // 取消之前的延迟重启
         pendingRestart?.cancel()
@@ -320,15 +348,15 @@ class TransferViewModel {
         }
     }
 
-    fun sendFileToDevice(targetDevice: NetworkDevice) {
+    fun sendFileToDevice(targetDevice: NetworkDevice, pairingCode: String? = null) {
         val file = NativeFileDialog.chooseFile(languageStrings.chooseFileToSend) ?: return
         startTransfer(targetDevice, file.name, file.length()) { taskId, onProgress ->
-            engine.sendFile(file, targetDevice, taskId, onProgress)
+            engine.sendFileDetailed(file, targetDevice, taskId, pairingCode, onProgress)
         }
     }
 
     /** 发送整个文件夹（含所有子文件夹与文件），接收端还原目录结构 */
-    fun sendFolderToDevice(targetDevice: NetworkDevice) {
+    fun sendFolderToDevice(targetDevice: NetworkDevice, pairingCode: String? = null) {
         val path = NativeFileDialog.chooseDirectory(languageStrings.chooseFolder) ?: return
         val folder = File(path)
         // 枚举目录必须在 IO 线程完成（大目录要数秒），所以任务先以「统计中」入列表；
@@ -341,7 +369,7 @@ class TransferViewModel {
             withContext(Dispatchers.Main) {
                 updateTask(taskId) { it.copy(fileSize = totalSize, sizePreparing = false) }
             }
-            engine.sendFiles(files, targetDevice, taskId, onProgress)
+            engine.sendFilesDetailed(files, targetDevice, taskId, pairingCode, onProgress)
         }
     }
 
@@ -350,7 +378,7 @@ class TransferViewModel {
         fileName: String,
         fileSize: Long,
         sizePreparing: Boolean = false,
-        sender: suspend (taskId: String, onProgress: (Float, Long, Long) -> Unit) -> Boolean,
+        sender: suspend (taskId: String, onProgress: (Float, Long, Long) -> Unit) -> SendOutcome,
     ) {
         val task = TransferTask(
             fileName = fileName,
@@ -364,7 +392,7 @@ class TransferViewModel {
         // 先登记再启动，避免极短任务在 finally 移除之后才执行到 activeTransfers[id] = job
         val transferJob = ioScope.launch(start = CoroutineStart.LAZY) {
             try {
-                val success = sender(task.id) { progress, speed, sent ->
+                val outcome = sender(task.id) { progress, speed, sent ->
                     uploadSpeeds[task.id] = speed
                     scope.launch {
                         // 使用引擎给出的真实字节数，而不是按比例换算。
@@ -387,14 +415,36 @@ class TransferViewModel {
                 }
 
                 scope.launch {
-                    updateTask(task.id) {
-                        it.copy(
-                            status = if (success) TransferStatus.COMPLETED
-                                    else TransferStatus.FAILED,
-                            progress = if (success) 1.0f else it.progress,
-                            speed = 0L,
-                            errorMessage = if (!success) languageStrings.transferFailedOrCancelled else null
-                        )
+                    updateTask(task.id) { cur ->
+                        // 用户已经取消过：不要再用「失败」把它盖掉
+                        if (cur.status == TransferStatus.CANCELLED) return@updateTask cur.copy(speed = 0L)
+                        when (outcome) {
+                            SendOutcome.SENT -> cur.copy(
+                                status = TransferStatus.COMPLETED,
+                                progress = 1f,
+                                speed = 0L,
+                                errorMessage = null,
+                            )
+                            SendOutcome.CANCELLED -> cur.copy(
+                                status = TransferStatus.CANCELLED,
+                                speed = 0L,
+                            )
+                            SendOutcome.PAIRING_REQUIRED -> cur.copy(
+                                status = TransferStatus.FAILED,
+                                speed = 0L,
+                                errorMessage = lanStrings.errorPairingRequired,
+                            )
+                            SendOutcome.PAIRING_REJECTED -> cur.copy(
+                                status = TransferStatus.FAILED,
+                                speed = 0L,
+                                errorMessage = lanStrings.errorPairingRejected,
+                            )
+                            SendOutcome.FAILED -> cur.copy(
+                                status = TransferStatus.FAILED,
+                                speed = 0L,
+                                errorMessage = languageStrings.transferFailedOrCancelled,
+                            )
+                        }
                     }
                 }
             } catch (e: CancellationException) {

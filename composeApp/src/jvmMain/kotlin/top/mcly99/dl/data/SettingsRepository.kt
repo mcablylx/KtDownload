@@ -53,6 +53,8 @@ object SettingsRepository {
     private const val KEY_LAN_SERVER_ENABLED = "lanServerEnabled"
     private const val KEY_LAN_SERVER_PORT = "lanServerPort"
     private const val KEY_LAN_DISCOVERY_ENABLED = "lanDiscoveryEnabled"
+    /** 网页上传是否要求访问令牌；旧配置没有此键时按开启处理（安全默认） */
+    private const val KEY_LAN_REQUIRE_TOKEN = "lanRequireToken"
     private const val KEY_KEEP_HLS_SEGMENTS = "keepHlsSegments"
     private const val KEY_PROBE_MEDIA_SIZE = "probeMediaSize"
     private const val KEY_DEEP_CATCH = "deepCatchEnabled"
@@ -131,6 +133,7 @@ object SettingsRepository {
         lanServerEnabled = props.boolOr(KEY_LAN_SERVER_ENABLED, defaults.lanServerEnabled),
         lanServerPort = props.intOr(KEY_LAN_SERVER_PORT, defaults.lanServerPort),
         lanDiscoveryEnabled = props.boolOr(KEY_LAN_DISCOVERY_ENABLED, defaults.lanDiscoveryEnabled),
+        lanRequireToken = props.boolOr(KEY_LAN_REQUIRE_TOKEN, defaults.lanRequireToken),
         keepHlsSegments = props.boolOr(KEY_KEEP_HLS_SEGMENTS, defaults.keepHlsSegments),
         probeMediaSize = props.boolOr(KEY_PROBE_MEDIA_SIZE, defaults.probeMediaSize),
         deepCatchEnabled = props.boolOr(KEY_DEEP_CATCH, defaults.deepCatchEnabled),
@@ -161,6 +164,7 @@ object SettingsRepository {
         setProperty(KEY_LAN_SERVER_ENABLED, settings.lanServerEnabled.toString())
         setProperty(KEY_LAN_SERVER_PORT, settings.lanServerPort.toString())
         setProperty(KEY_LAN_DISCOVERY_ENABLED, settings.lanDiscoveryEnabled.toString())
+        setProperty(KEY_LAN_REQUIRE_TOKEN, settings.lanRequireToken.toString())
         setProperty(KEY_KEEP_HLS_SEGMENTS, settings.keepHlsSegments.toString())
         setProperty(KEY_PROBE_MEDIA_SIZE, settings.probeMediaSize.toString())
         setProperty(KEY_DEEP_CATCH, settings.deepCatchEnabled.toString())

@@ -26,7 +26,15 @@ data class NetworkDevice(
     val name: String,
     val ipAddress: String,
     val port: Int,
-    val lastSeen: Long = System.currentTimeMillis()
+    val lastSeen: Long = System.currentTimeMillis(),
+    /**
+     * 对方接收文件是否要求配对码。
+     *
+     * 由发现广播的尾部可选字段带出（`DISCOVERY|v1|id|name|port|1`）；旧版广播没有这个
+     * 字段，一律按 `false` 处理 —— 发送端因此不会弹配对码输入框，直接发过去，
+     * 由对端自己决定收不收。
+     */
+    val requiresPairing: Boolean = false,
 )
 
 /**

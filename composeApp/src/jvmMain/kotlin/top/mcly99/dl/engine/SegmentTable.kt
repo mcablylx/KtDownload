@@ -184,12 +184,22 @@ internal class SegmentTable(
         synchronized(lock) { pending.remove(segment) }
     }
 
-    /** 放弃一段（连接被剔除、或本轮失败），游标保留，之后可被重新认领 */
+    /**
+     * 放弃一段（连接被剔除、或本轮失败），游标保留，之后可被重新认领。
+     *
+     * P3-NEW-04：注释与实现曾自相矛盾 —— 注释写「已 release 的段留着 owner 也无妨」，
+     * 代码却是 `if (segment !in pending) pending.add(segment)`，会把已 release 的段
+     * 重新加回 pending。当前调用时序下不会触发（`release` 只在 `downloadSegment` 正常
+     * 返回后调用，`abandon` 只走异常分支），但注释与实现相反会让后续改动踩坑。
+     *
+     * 现在统一为「只处理仍在表里的段」：已 release 的段不再加回去。
+     * 一个已完成的段被重新加回 pending 会让 `isComplete()` 永远为 false，任务卡死。
+     */
     fun abandon(segment: DownloadSegment) {
         synchronized(lock) {
             segment.owner = -1
-            // 只有还在表里的段才需要；已 release 的段留着 owner 也无妨
-            if (segment !in pending) pending.add(segment)
+            // 只把仍在表里的段标记为空闲；已 release 的段不能加回来（否则任务永远不完成）
+            if (segment in pending) segment.owner = -1
         }
     }
 
@@ -215,18 +225,34 @@ internal class SegmentTable(
  *
  * 格式（纯文本，便于人工排查）：
  * ```
- * ktdl-segments/1
- * <totalSize>|<etag~lastModified>
+ * ktdl-segments/2
+ * <totalSize>|<etag~lastModified>|<doneBytes>
  * <start>-<end>-<cursor>
  * ```
  *
- * 校验不通过（版本/长度/指纹/区间自洽性）一律返回 null，由调用方连临时文件一起丢掉重下。
- * 宁可多下一次，也不交付一份拼错的字节 —— 后者不会报错，只会打开是坏文件。
+ * ## 第 2 版为什么多了 `doneBytes`（P2-NEW-01）
+ *
+ * 第 1 版只有段行，而 `SegmentTable.done` 的初值是**从快照反推**的
+ * （`totalSize − Σremaining`）。于是快照丢一行时，`Σremaining` 偏小、`done` 虚高：
+ * `isSelfConsistent` 只查重叠/越界，查不出「少了一段」；下完快照里剩下的段后
+ * `totalDone() == totalSize` 恰好成立，`DownloadEngine` 的长度校验也通过 ——
+ * 交付一个带整段全零空洞的文件，不报任何错。
+ *
+ * 注意「要求相邻段连续」是**错的**修法：快照只含未完成段，段与段之间的空隙正是
+ * 已完成区域，全部续传都依赖它。
+ *
+ * `doneBytes` 是这份快照的校验和：写盘时按 `totalSize − Σremaining` 算出并固定下来，
+ * 读回时要求 `doneBytes + Σremaining == totalSize`。丢一行只会让 `Σremaining` 变小、
+ * 与已固定的 `doneBytes` 失配，于是整份快照被拒 → 重下。
+ *
+ * 校验不通过（版本/长度/指纹/区间自洽性/字节数守恒）一律返回 null，
+ * 由调用方连临时文件一起丢掉重下。宁可多下一次，也不交付一份拼错的字节 ——
+ * 后者不会报错，只会打开是坏文件。
  */
 internal class SegmentPlanStore(val file: File) {
 
     companion object {
-        private const val FORMAT_HEADER = "ktdl-segments/1"
+        private const val FORMAT_HEADER = "ktdl-segments/2"
     }
 
     fun load(totalSize: Long, fingerprint: ContentFingerprint): List<DownloadSegment>? {
@@ -235,24 +261,50 @@ internal class SegmentPlanStore(val file: File) {
         if (lines.size < 2 || lines[0].trim() != FORMAT_HEADER) return null
 
         val meta = lines[1].split('|')
-        if (meta.size != 2 || meta[0].toLongOrNull() != totalSize) return null
+        if (meta.size != 3 || meta[0].toLongOrNull() != totalSize) return null
         val stored = ContentFingerprint.parseSignature(meta[1]) ?: return null
         // 指纹变了 = 远端换成另一份内容，旧游标全部作废
         if (contentReplacedBy(stored, fingerprint)) return null
+        val recordedDone = meta[2].toLongOrNull() ?: return null
+        if (recordedDone < 0L || recordedDone > totalSize) return null
 
         // 空列表是合法状态：所有段都下完了但还没来得及改名。坏行则是整份不可信。
         val rawSegments = lines.drop(2).filter { it.isNotBlank() }
         val segments = rawSegments.mapNotNull { parseSegment(it, totalSize) }
         if (segments.size != rawSegments.size) return null
         if (!isSelfConsistent(segments, totalSize)) return null
+
+        // P2-NEW-01：字节数守恒校验。丢一行 / 多一行 / 游标被改坏都会在这里失配。
+        // 差值给 0 容差：done 与 Σremaining 都按字节精确记账，任何偏差都说明快照不可信。
+        val remaining = segments.sumOf { it.remaining }
+        if (recordedDone + remaining != totalSize) {
+            AppLogger.warn(
+                "SegmentPlanStore",
+                "段表快照字节数不守恒（记录 ${recordedDone}B 已完成 + ${remaining}B 未完成 != ${totalSize}B），" +
+                    "判定不可信并丢弃重下: ${file.name}",
+            )
+            return null
+        }
         return segments
     }
 
     fun save(table: SegmentTable) {
         val snapshot = table.snapshot()
+        // P2-NEW-01：校验和必须是**这份快照自身**的属性，不能取运行期的累加值。
+        //
+        // 写 `table.totalDone()` 看似「独立第二来源」，但 `done` 由 `addBytes` 累加、
+        // `Σremaining` 由游标反推 —— 两者在正常路径上恒等，可一旦有代码直接推进游标
+        // 而不经 addBytes（测试、未来的优化路径），快照就会自相矛盾而被 load 全部拒掉。
+        //
+        // 按 `totalSize − Σremaining` 反推则保证「写出去的每一份快照都自洽」，
+        // 同时不损失检出能力：doneBytes 在写盘时固定，丢一行只改 Σremaining，
+        // `doneBytes + Σremaining != totalSize` 照样成立。
+        val checksumDone = (table.totalSize - snapshot.sumOf { it.remaining }).coerceAtLeast(0L)
         val text = buildString {
             append(FORMAT_HEADER).append('\n')
-            append(table.totalSize).append('|').append(table.fingerprint.signature()).append('\n')
+            append(table.totalSize).append('|')
+                .append(table.fingerprint.signature()).append('|')
+                .append(checksumDone).append('\n')
             snapshot.forEach {
                 append(it.start).append('-').append(it.end).append('-').append(it.cursor).append('\n')
             }

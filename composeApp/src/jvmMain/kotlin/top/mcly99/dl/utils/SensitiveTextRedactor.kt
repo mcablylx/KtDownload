@@ -25,11 +25,19 @@ object SensitiveTextRedactor {
      * P1-05：账号标识同样属于个人敏感信息——登录请求体里的 `phone_number` /
      * `passport` / `mobile` / `username` / `account`（含 camelCase 变体）此前原样进
      * 诊断日志与异常文本，随诊断包分发。这里统一纳入词表，落盘与导出两道都生效。
+     *
+     * P3-NEW-02：补上 `userId` / `user_id` / `email` / `login_name` / `user_name`。
+     * 前一轮验证时这些是漏网的：词表按词根模糊匹配，`userId` 不含任何已有词根所以原样落盘。
+     * 它们是标识符而非凭证，泄露影响低于密码，但同属个人可识别信息，随诊断包分发时应一并打码。
+     *
+     * 注意 `user_id` / `login_name` 这类**带分隔符**的写法必须显式列出：
+     * `[A-Za-z0-9_.\-]*` 允许前后缀，但 `user` + `id` 中间的 `_` 让它匹配不到 `uid` 之类的词根。
      */
     private const val SECRET_KEY =
         "[A-Za-z0-9_.\\-]*(?:password|passwd|pwd|passcode|token|secret|credential|" +
             "authorization|cookie|session|sekey|bdstoken|stoken|api_?key|sign|" +
-            "phone|mobile|passport|username|account)[A-Za-z0-9_.\\-]*"
+            "phone|mobile|passport|username|account|user_?id|user_?name|login_?name|" +
+            "email)[A-Za-z0-9_.\\-]*"
 
     /** JSON 形态："password":"xxx" / "accessToken":123 */
     private val JSON_SECRET = Regex(

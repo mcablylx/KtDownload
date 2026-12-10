@@ -105,6 +105,36 @@ class SegmentTableTest {
         assertEquals(1, retaken.shedCount)
     }
 
+    /**
+     * P3-NEW-04：已 release 的段被 `abandon` 时不能重新加回 pending。
+     *
+     * 修复前注释写「已 release 的段留着 owner 也无妨」，实现却是
+     * `if (segment !in pending) pending.add(segment)` —— 会把已完成段塞回表里，
+     * 于是 `isComplete()` 永远为 false，任务卡死在「还有 N 段未完成」。
+     *
+     * 当前调用时序下不会触发（release 与 abandon 在互斥分支），但这条断言钉住语义，
+     * 防止后续重构把两个分支的顺序改到一起时回归。
+     */
+    @Test
+    fun abandoning_an_already_released_segment_does_not_revive_it() {
+        val table = newTable(64L * mib, 2)
+        val segment = table.claim(0, -1L)!!
+        segment.cursor = segment.end + 1L
+        table.release(segment)
+
+        table.abandon(segment)
+
+        assertTrue(
+            table.isComplete() || table.pendingCount == 1,
+            "已完成的段被 abandon 后不能回到 pending（否则任务永远无法判定完成）",
+        )
+        assertEquals(1, table.pendingCount, "只剩另一段未完成")
+        // 已被 release 的那段不能被重新认领
+        val next = table.claim(1, -1L)
+        assertNotNull(next)
+        assertTrue(next !== segment, "已完成的段不应被重新认领")
+    }
+
     @Test
     fun concurrent_workers_cover_every_byte_exactly_once() {
         // 真并发：8 个 worker 抢 4 个初始段，过程中会切分、会接尾。
@@ -220,6 +250,17 @@ class SegmentTableTest {
 
     @Test
     fun an_unknown_format_version_is_rejected() {
+        // 第 2 版是当前版本；第 1 版（无 doneBytes）与更高的第 3 版都必须被拒
+        store.file.writeText("ktdl-segments/1\n${64L * mib}|~\n0-1023-0\n")
+        assertNull(store.load(64L * mib, ContentFingerprint.UNKNOWN), "旧版本格式应被拒")
+
+        store.file.writeText("ktdl-segments/3\n${64L * mib}|~|0\n0-1023-0\n")
+        assertNull(store.load(64L * mib, ContentFingerprint.UNKNOWN), "未知的新版本应被拒")
+    }
+
+    @Test
+    fun a_snapshot_missing_the_done_field_is_rejected() {
+        // P2-NEW-01：缺 doneBytes 就没有校验和，无法验证字节数守恒
         store.file.writeText("ktdl-segments/2\n${64L * mib}|~\n0-1023-0\n")
 
         assertNull(store.load(64L * mib, ContentFingerprint.UNKNOWN))
@@ -227,9 +268,10 @@ class SegmentTableTest {
 
     @Test
     fun an_empty_snapshot_means_everything_finished() {
-        // 所有段下完但还没来得及改名就被杀死：快照里没有段行，恢复时应当直接收尾
+        // 所有段下完但还没来得及改名就被杀死：快照里没有段行，恢复时应当直接收尾。
+        // 此时 doneBytes 必须等于 totalSize，否则守恒校验不通过。
         val total = 64L * mib
-        store.file.writeText("ktdl-segments/1\n$total|~\n")
+        store.file.writeText("ktdl-segments/2\n$total|~|$total\n")
 
         val loaded = store.load(total, ContentFingerprint.UNKNOWN)
         assertNotNull(loaded)
@@ -240,10 +282,91 @@ class SegmentTableTest {
     fun overlapping_segments_are_rejected() {
         val total = 64L * mib
         store.file.writeText(
-            "ktdl-segments/1\n$total|~\n0-${32 * mib - 1}-0\n${16 * mib}-${63 * mib}-${16 * mib}\n",
+            "ktdl-segments/2\n$total|~|0\n0-${32 * mib - 1}-0\n${16 * mib}-${63 * mib}-${16 * mib}\n",
         )
 
         assertNull(store.load(total, ContentFingerprint.UNKNOWN), "重叠区间会让两个连接写同一批字节")
+    }
+
+    /**
+     * P2-NEW-01：快照丢一行必须被拒，而不是交付一个带整段空洞的文件。
+     *
+     * 修复前 `isSelfConsistent` 只查重叠与越界，丢一行时：
+     * `done` 由 `totalSize − Σremaining` 反推 → 虚高；下完快照里剩下的段后
+     * `totalDone() == totalSize` 恰好成立 → `DownloadEngine` 的长度校验通过 →
+     * 交付一个中间全零、长度正确的文件，且不报任何错。
+     *
+     * 现在 `doneBytes` 是独立累加的校验和，丢一行必然让 `done + Σremaining != totalSize`。
+     */
+    @Test
+    fun a_snapshot_missing_a_segment_row_is_rejected() {
+        val total = 64L * mib
+        // 真实状态：4 段各 16 MiB，一段都没下 → done = 0。
+        // 末段必须一直覆盖到 total − 1（buildSegments 的末段吃余数），
+        // 写成 63 * mib 会让 Σremaining 少 1 MiB、误触发守恒校验。
+        val complete = "ktdl-segments/2\n$total|~|0\n" +
+            "0-${16 * mib - 1}-0\n" +
+            "${16 * mib}-${32 * mib - 1}-${16 * mib}\n" +
+            "${32 * mib}-${48 * mib - 1}-${32 * mib}\n" +
+            "${48 * mib}-${total - 1}-${48 * mib}\n"
+        store.file.writeText(complete)
+        assertNotNull(store.load(total, ContentFingerprint.UNKNOWN), "完整快照必须能加载")
+
+        // 丢掉中间 16–32 MiB 那一行（模拟写盘被截断 / 磁盘满 / 手动损坏）
+        val truncated = "ktdl-segments/2\n$total|~|0\n" +
+            "0-${16 * mib - 1}-0\n" +
+            "${32 * mib}-${48 * mib - 1}-${32 * mib}\n" +
+            "${48 * mib}-${total - 1}-${48 * mib}\n"
+        store.file.writeText(truncated)
+
+        assertNull(
+            store.load(total, ContentFingerprint.UNKNOWN),
+            "丢一行的快照会让 Σremaining 偏小、done 虚高，必须被拒而不是交付空洞文件",
+        )
+    }
+
+    /**
+     * P2-NEW-01 的反向：段间空隙是**合法的**（代表已完成区域），不能因为「不连续」就拒。
+     *
+     * 这条断言钉住一个容易改错的修法：快照只含未完成段，要求「相邻连续 / 首段从 0 开始」
+     * 会让所有正常续传都被判无效。
+     */
+    @Test
+    fun gaps_between_pending_segments_are_legitimate() {
+        val total = 64L * mib
+        // 0–32 MiB 与 48–64 MiB 已下完，只剩中间一段 [32 MiB, 47 MiB]；
+        // 段间空隙就是已完成区域。
+        //
+        // doneBytes 必须精确等于 totalSize − Σremaining：闭区间 remaining 是
+        // 47 MiB − 32 MiB + 1 = 16 MiB + 1 字节，别按 16 MiB 估。
+        val start = 32L * mib
+        val end = 47L * mib
+        val remaining = end - start + 1L
+        val done = total - remaining
+        store.file.writeText(
+            "ktdl-segments/2\n$total|~|$done\n$start-$end-$start\n",
+        )
+
+        val loaded = store.load(total, ContentFingerprint.UNKNOWN)
+        assertNotNull(loaded, "段间空隙代表已完成区域，不能因为不连续就丢弃进度")
+        assertEquals(1, loaded.size)
+        assertEquals(32L * mib, loaded[0].start)
+    }
+
+    /**
+     * P2-NEW-01：游标被改坏（指向已写过的位置）同样要能查出来。
+     *
+     * 守恒校验对游标敏感：游标偏小 → Σremaining 偏大 → 与 doneBytes 失配。
+     */
+    @Test
+    fun a_tampered_cursor_is_rejected() {
+        val total = 64L * mib
+        // 记录 done = 16 MiB，但游标写回起点（相当于声称这 16 MiB 没下）
+        store.file.writeText(
+            "ktdl-segments/2\n$total|~|${16 * mib}\n0-${16 * mib - 1}-0\n",
+        )
+
+        assertNull(store.load(total, ContentFingerprint.UNKNOWN), "游标与 doneBytes 不自洽必须被拒")
     }
 
     private fun newTable(

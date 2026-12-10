@@ -573,24 +573,28 @@ private object LanzouAdapter : MyDrivePlatformAdapter {
     )
     override val rootDirId: String = LanzouConstants.ROOT_FOLDER_ID
 
-    @Volatile
-    private var cachedKey: Int = 0
-
-    @Volatile
-    private var cachedUid: String = ""
-
-    @Volatile
-    private var cachedVei: String = ""
+    /**
+     * 按**完整凭证**缓存登录参数（P2-NEW-04）。
+     *
+     * 原实现用 `credential.hashCode()` 作单槽键：32 位整数有碰撞风险，且槽位只有一个，
+     * 两个账号交替操作时会互相踢掉、反复重新请求；真碰撞时账号 B 会复用账号 A 的
+     * `uid` / `vei`，表现为「读到别人的文件列表」。
+     *
+     * 改用完整凭证作键的 `ConcurrentHashMap`：键相同即同一凭证、值必然相同，
+     * 不存在碰撞；多账号各自保留一份，也不必互相驱逐。
+     *
+     * 与 `CloudDriveService.repository()` 用完整凭证做 key 的口径保持一致。
+     */
+    private val paramCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
 
     private suspend fun params(ctx: DriveContext): Pair<String, String> {
-        val key = ctx.credential.hashCode()
-        if (key == cachedKey && cachedUid.isNotBlank()) return cachedUid to cachedVei
+        paramCache[ctx.credential]?.let { return it }
         val p = api.fetchLoginParams(ctx.credential)
             ?: throw IllegalStateException("蓝奏云登录态无效，无法读取个人盘参数，请重新登录")
-        cachedKey = key
-        cachedUid = p.uid
-        cachedVei = p.vei
-        return p.uid to p.vei
+        val entry = p.uid to p.vei
+        // 并发同凭证时后写者覆盖同值，无副作用
+        paramCache[ctx.credential] = entry
+        return entry
     }
 
     private fun numeric(id: String): String = id

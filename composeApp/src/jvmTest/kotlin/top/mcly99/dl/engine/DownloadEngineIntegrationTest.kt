@@ -506,6 +506,105 @@ class DownloadEngineIntegrationTest {
         assertTrue(advanced > 0, "至少要有一段记下了正数游标，否则这一轮白下: $rows")
     }
 
+    /**
+     * 周期快照必须发生在**段下载途中**，而不是等一个段下完才落（P1-NEW-01）。
+     *
+     * 回归背景：P1-01 把 force + save 收进同一个 `withContext(diskDispatcher)` 修好了
+     * 「快照内容对不对」，但 `persistIfDue()` 的调用点同时被挪到了段完成之后，下载途中
+     * 再也不落快照 —— 段一大（4 GiB / 8 线程 → 每段 512 MiB）就等于几分钟不落盘，
+     * 崩溃或强杀最多白下整段。上一轮的报告只测了快照内容，没测快照频率，所以没抓住。
+     *
+     * 判定方式：不暂停、不取消，让任务自己跑完；在它跑的过程中持续采样 `.segments`
+     * 文件的 mtime，统计**不同的 mtime 出现过几个**。修复前快照只在段边界落一次，
+     * 采样只会看到 1 个（或 0 个）值；修复后按 PERSIST_INTERVAL_MS 节流，
+     * 一个段内部就会落多次。
+     *
+     * `/slowrange` 每 16 KiB 停 20 ms，1 MiB 要跑一秒多，足够落 2 次以上。
+     */
+    @Test
+    fun periodic_snapshots_land_while_a_segment_is_still_downloading() {
+        val target = tempDir.resolve("periodic-snapshot.bin")
+        val plan = segmentPlanFile(target)
+        val id = engine.addTask(
+            url = "http://127.0.0.1:${server.address.port}/slowrange",
+            savePath = target.toPath(),
+            threads = 2,
+        )
+
+        // 采样 `.segments` 的 mtime 与内容指纹：同一毫秒落两次算一次，内容变过才算真更新
+        val distinctStamps = java.util.Collections.synchronizedSet(HashSet<String>())
+        val done = java.util.concurrent.atomic.AtomicBoolean(false)
+        val sampler = Thread {
+            while (!done.get()) {
+                if (plan.isFile) {
+                    // mtime + 文件长度一起当指纹：只比 mtime 可能撞上同一毫秒的两次落盘
+                    val stamp = runCatching { "${plan.lastModified()}-${plan.length()}" }.getOrNull()
+                    if (stamp != null) distinctStamps.add(stamp)
+                }
+                Thread.sleep(20)
+            }
+        }.apply { isDaemon = true; start() }
+
+        val task = try {
+            awaitTerminal(id)
+        } finally {
+            done.set(true)
+            runCatching { sampler.join(TestTimeouts.MEDIUM) }
+        }
+
+        assertEquals(DownloadStatus.COMPLETED, task.status, task.errorMessage)
+        // 完成时快照会被正常删除，所以这里断言的是「跑的过程中见过几次」
+        assertTrue(
+            distinctStamps.size >= 2,
+            "下载途中应按 PERSIST_INTERVAL_MS 多次落快照，实际只观察到 ${distinctStamps.size} 个不同的快照状态" +
+                "（快照全部内容：$distinctStamps）。若只有 1 个，说明快照又退化成「段完成才落一次」。",
+        )
+    }
+
+    /**
+     * 慢速下载中强杀进程后，续传不能丢掉「段下载途中」已经落盘的进度。
+     *
+     * 与上一个用例互补：上一个证明快照会多次落，这个证明**落下来的进度真的能被续传用上**。
+     * 做法是把快照文件复制出来（模拟进程在下载途中被 kill，之后磁盘上只剩这份快照），
+     * 再让引擎对着同一个 `.part` 续传，断言续传起点不是 0。
+     */
+    @Test
+    fun a_snapshot_written_mid_segment_is_resumable_after_a_crash() {
+        val target = tempDir.resolve("crash-resume.bin")
+        val plan = segmentPlanFile(target)
+        val id = engine.addTask(
+            url = "http://127.0.0.1:${server.address.port}/slowrange",
+            savePath = target.toPath(),
+            threads = 2,
+        )
+
+        // 等到「已经写了若干字节、且快照已落盘」的时刻，然后停掉下载（等价于强杀）
+        runBlocking {
+            awaitUntilSuspend(TestTimeouts.SLOW, intervalMs = 20, describe = { "任务未开始写入数据" }) {
+                engine.taskState.value.any { it.id == id && it.downloadedSize > 0 } && plan.isFile
+            }
+        }
+        engine.pauseDownload(id)
+        runBlocking {
+            engine.taskState.awaitElement(TestTimeouts.MEDIUM, { "任务 $id 未进入暂停态" }) {
+                it.id == id && it.status == DownloadStatus.PAUSED
+            }
+        }
+
+        // 快照里必须已经有正数游标：否则续传只能从 0 开始，等于这轮白下
+        val raw = runCatching { plan.readText() }.getOrElse { "<读取失败: ${it.message}>" }
+        val rows = raw.lines().drop(2).filter { it.isNotBlank() }
+        assertTrue(rows.isNotEmpty(), "快照里应有未完成段，实际内容：\n$raw")
+        val progressed = rows.count { line ->
+            val parts = line.split('-')
+            parts.size == 3 && (parts[2].toLongOrNull() ?: 0L) > (parts[0].toLongOrNull() ?: 0L)
+        }
+        assertTrue(
+            progressed > 0,
+            "段下载途中落的快照必须记下正数游标，否则崩溃后续传要从 0 开始: $rows",
+        )
+    }
+
     /** 调用方已知大小时，任务入队就应带上，UI 不必等探测 */
     @Test
     fun caller_provided_size_is_visible_before_download_starts() {

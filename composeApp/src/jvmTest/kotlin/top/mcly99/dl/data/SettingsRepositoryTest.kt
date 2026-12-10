@@ -185,4 +185,24 @@ class SettingsRepositoryTest {
         val props = Properties().apply { setProperty("autoCheckUpdate", "YES") }
         assertTrue(SettingsRepository.fromProperties(props).autoCheckUpdate)
     }
+
+    // ------------------------------------------------ 网页上传令牌开关
+
+    @Test
+    fun lan_require_token_is_on_by_default_and_round_trips() {
+        // 安全默认：旧配置没有这个键时必须仍然要求令牌，不能因为新增开关变成免令牌
+        assertTrue(SettingsRepository.fromProperties(Properties()).lanRequireToken)
+
+        val off = AppSettings(lanRequireToken = false)
+        val saved = SettingsRepository.toProperties(off)
+        assertEquals("false", saved.getProperty("lanRequireToken"))
+        assertFalse(SettingsRepository.fromProperties(saved).lanRequireToken)
+        assertTrue(SettingsRepository.fromProperties(SettingsRepository.toProperties(AppSettings())).lanRequireToken)
+    }
+
+    @Test
+    fun malformed_lan_require_token_flag_falls_back_to_the_safe_default() {
+        val props = Properties().apply { setProperty("lanRequireToken", "no") }
+        assertTrue(SettingsRepository.fromProperties(props).lanRequireToken)
+    }
 }

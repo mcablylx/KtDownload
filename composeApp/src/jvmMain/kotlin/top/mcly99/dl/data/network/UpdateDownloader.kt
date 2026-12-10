@@ -139,11 +139,31 @@ class UpdateDownloader(
                         val buffer = ByteArray(64 * 1024)
                         var received = 0L
                         var lastReportBytes = -1L
+                        // P2-NEW-05：下载循环必须有字节上限。
+                        //
+                        // 原实现 `while(true) { read; write }` 无任何上限，`total` 只用于进度显示，
+                        // 而 SHA-256 / 大小校验都在**整个文件写完之后**才做。用户自定义镜像或
+                        // 中间人只要返回一个超大响应，就能一路把磁盘写满。
+                        //
+                        // 上限取「声明大小 + 余量」：asset.size 是服务端声明值，Content-Length 是
+                        // 响应头声明值，两者都可能撒谎，所以再留一点余量给实现差异；
+                        // 两者都未知时用一个保守的绝对上限兜底。
+                        val limit = when {
+                            asset.size > 0 -> asset.size + SIZE_TOLERANCE_BYTES
+                            total > 0 -> total + SIZE_TOLERANCE_BYTES
+                            else -> MAX_UNVERIFIED_DOWNLOAD_BYTES
+                        }
                         while (true) {
                             if (cancelled) throw UpdateCancelled()
                             currentCoroutineContext().ensureActive() // 外部协程取消也能立刻中断
                             val n = input.read(buffer)
                             if (n < 0) break
+                            if (received + n > limit) {
+                                throw IllegalStateException(
+                                    "安装包超出合理大小：已接收 ${received + n} 字节，上限 $limit 字节" +
+                                        "（声明大小 ${if (asset.size > 0) asset.size else total}）",
+                                )
+                            }
                             output.write(buffer, 0, n)
                             received += n
                             // 按字节节流（每 256KB）而非按 1%：低速网络下进度条也能持续可见地推进
@@ -247,3 +267,18 @@ class UpdateDownloader(
 
 /** 用户取消下载的信号（不视为错误）。 */
 class UpdateCancelled : Exception("update download cancelled")
+
+/**
+ * 声明大小之上允许的余量（P2-NEW-05）。
+ *
+ * `asset.size` 与 `Content-Length` 都可能与实际略有出入（重打包、压缩传输、
+ * 服务端实现差异），留 1 MiB 避免把正常下载误判成攻击。
+ */
+private const val SIZE_TOLERANCE_BYTES = 1L * 1024 * 1024
+
+/**
+ * 大小完全未知时的绝对上限（P2-NEW-05）。
+ *
+ * 桌面安装包正常在几百 MB 以内，1 GiB 足够宽松，又能挡住「无限响应写满磁盘」。
+ */
+private const val MAX_UNVERIFIED_DOWNLOAD_BYTES = 1L * 1024 * 1024 * 1024

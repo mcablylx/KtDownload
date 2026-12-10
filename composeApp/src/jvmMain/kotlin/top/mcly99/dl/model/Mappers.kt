@@ -50,6 +50,7 @@ fun NetworkDevice.toUiDevice(
     type = DeviceType.Desktop,
     online = online ?: (now - lastSeen < AppConstants.DEVICE_OFFLINE_TIMEOUT_MS),
     lastSeenEpochMs = lastSeen,
+    requiresPairing = requiresPairing,
 )
 
 fun TransferTask.toUiTransfer(): UiTransfer = UiTransfer(

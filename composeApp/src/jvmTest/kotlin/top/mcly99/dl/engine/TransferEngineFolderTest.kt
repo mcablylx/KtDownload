@@ -90,4 +90,64 @@ class TransferEngineFolderTest {
             receive.deleteRecursively()
         }
     }
+
+    /**
+     * P2-NEW-03：多个发送端并发发同名文件，落盘路径必须互不冲突。
+     *
+     * 原实现用 `exists()` 判断后返回（check-then-act）：两个连接都会看到「路径不存在」，
+     * 随后写同一个文件 —— 落盘结果互相覆盖、长度错乱。改成 `createNewFile()`
+     * （`O_CREAT|O_EXCL`）后只有一个调用者能抢到该文件名。
+     *
+     * 断言方式：N 个并发抢占同一个名字，最终必须得到 N 个**不同**路径，
+     * 且每个文件的内容都完整等于自己那一份（没有被别人的字节覆盖）。
+     */
+    @Test
+    fun concurrent_same_name_receives_never_share_one_path() {
+        val engine = TransferEngine()
+        val dir = Files.createTempDirectory("collide").toFile()
+        try {
+            val threadCount = 8
+            val start = java.util.concurrent.CountDownLatch(1)
+            val results = java.util.concurrent.ConcurrentHashMap<String, String>()
+            val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+
+            val threads = (0 until threadCount).map { i ->
+                Thread {
+                    try {
+                        start.await()
+                        val path = engine.resolveUniqueFileForTest(File(dir, "same.txt"))
+                        // 抢到路径后写自己的内容；随后检查内容是否被别的线程覆盖
+                        path.writeText("payload-$i")
+                        results[path.name] = path.readText()
+                    } catch (t: Throwable) {
+                        errors += t
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+            start.countDown()
+            threads.forEach { it.join(TestTimeouts.MEDIUM) }
+
+            assertTrue(errors.isEmpty(), "并发抢占不应抛异常: ${errors.map { it.message }}")
+            assertEquals(
+                threadCount,
+                results.size,
+                "每个发送端必须拿到不同路径，实际只有 ${results.size} 个: ${results.keys}",
+            )
+            // 内容不能被覆盖：每个文件名对应的内容必须唯一且是完整的一份
+            val payloads = results.values.toSet()
+            assertEquals(
+                threadCount,
+                payloads.size,
+                "落盘内容被互相覆盖，说明多个线程写到了同一个文件: $results",
+            )
+            payloads.forEach { payload ->
+                assertTrue(
+                    payload.matches(Regex("""payload-\d+""")),
+                    "内容被截断或混杂: '$payload'",
+                )
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

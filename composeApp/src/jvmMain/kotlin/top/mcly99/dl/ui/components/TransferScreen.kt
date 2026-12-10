@@ -56,6 +56,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import top.mcly99.dl.data.defaultSettings
 import top.mcly99.dl.data.initialMockDevices
@@ -63,8 +64,12 @@ import top.mcly99.dl.data.initialMockTransfers
 import top.mcly99.dl.model.*
 import top.mcly99.dl.theme.FlowDownColors
 import top.mcly99.dl.theme.FlowDownTheme
+import top.mcly99.dl.theme.LanHelpStrings
+import top.mcly99.dl.theme.LanTokenStrings
 import top.mcly99.dl.theme.Strings
 import top.mcly99.dl.theme.TransferExtraStrings
+import top.mcly99.dl.theme.lanHelpStrings
+import top.mcly99.dl.theme.lanTokenStrings
 import top.mcly99.dl.theme.transferExtraStrings
 import top.mcly99.dl.utils.AppConstants
 import top.mcly99.dl.utils.copyTextToClipboard
@@ -77,8 +82,9 @@ fun TransferScreen(
     transfers: List<UiTransfer>,
     settings: AppSettings,
     onLanServerEnabled: (Boolean) -> Unit,
-    onSendToDevice: (String) -> Unit = {},
-    onSendFolderToDevice: (String) -> Unit = {},
+    /** 参数：设备 id、对方配对码（对方不要求配对时为 null） */
+    onSendToDevice: (String, String?) -> Unit = { _, _ -> },
+    onSendFolderToDevice: (String, String?) -> Unit = { _, _ -> },
     onCancelTransfer: (String) -> Unit = {},
     onRemoveTransfer: (String) -> Unit = {},
     onClearFinished: () -> Unit = {},
@@ -91,13 +97,22 @@ fun TransferScreen(
     webServerPort: Int = AppConstants.DEFAULT_WEB_PORT,
     discoveryRunning: Boolean = true,
     fileServerRunning: Boolean = true,
+    /** 本机接收配对码；空串 = 未启用配对（同网段可直接发文件过来） */
+    localPairingCode: String = "",
     extra: TransferExtraStrings = transferExtraStrings(Strings.current.language),
+    /** 问号弹窗文案；默认跟随运行时语言，不硬编码中文 */
+    help: LanHelpStrings = lanHelpStrings(Strings.current.language),
+    /** 配对码相关文案；默认跟随运行时语言 */
+    lanToken: LanTokenStrings = lanTokenStrings(Strings.current.language),
     modifier: Modifier = Modifier,
 ) {
     val s = Strings.current
 
     var tab by remember { mutableIntStateOf(0) }
     var copied by remember { mutableStateOf(false) }
+    // 「连不上」是这块最高频的问题，而答案（放行入站 UDP 9876）只写在 README 的端口表里，
+    // 所以在标签栏右侧挂一个问号，把排查结论和可直接复制的命令放进应用内。
+    var showHelp by remember { mutableStateOf(false) }
     // P1-25：只有服务真正启动后 `webServerUrl` 才是带令牌的地址。原先在这里用
     // `"http://$ip:$port/"` 兜底，拼出一个**必定 403** 的地址并且还能被复制走。
     // 现在未就绪时输入框显示占位文案，复制按钮直接禁用。
@@ -112,19 +127,39 @@ fun TransferScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(24.dp),
         ) {
-            // 使用 PrimaryTabRow 替代已弃用的 TabRow（Material3 推荐）
-            PrimaryTabRow(
-                selectedTabIndex = tab,
-                containerColor = Color.Transparent,
-                contentColor = FlowDownColors.Foreground,
-            ) {
-                Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text(s.tabDeviceDiscovery) })
-                Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text(s.tabWebUpload) })
-                Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text(s.tabTransferHistory) })
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                // 使用 PrimaryTabRow 替代已弃用的 TabRow（Material3 推荐）
+                PrimaryTabRow(
+                    selectedTabIndex = tab,
+                    modifier = Modifier.weight(1f),
+                    containerColor = Color.Transparent,
+                    contentColor = FlowDownColors.Foreground,
+                ) {
+                    Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text(s.tabDeviceDiscovery) })
+                    Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text(s.tabWebUpload) })
+                    Tab(selected = tab == 2, onClick = { tab = 2 }, text = { Text(s.tabTransferHistory) })
+                }
+                IconButton(onClick = { showHelp = true }, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.HelpOutline,
+                        contentDescription = help.openHelp,
+                        tint = FlowDownColors.MutedForeground,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
             }
             Spacer(Modifier.height(16.dp))
             when (tab) {
-                0 -> DevicesTab(devices, onSendToDevice, onSendFolderToDevice, discoveryRunning, fileServerRunning, extra)
+                0 -> DevicesTab(
+                    devices = devices,
+                    onSendToDevice = onSendToDevice,
+                    onSendFolderToDevice = onSendFolderToDevice,
+                    discoveryRunning = discoveryRunning,
+                    fileServerRunning = fileServerRunning,
+                    localPairingCode = localPairingCode,
+                    extra = extra,
+                    lanToken = lanToken,
+                )
                 1 -> WebTab(
                     settings = settings,
                     webUrl = displayUrl,
@@ -140,19 +175,34 @@ fun TransferScreen(
                 2 -> HistoryTab(transfers, extra, onCancelTransfer, onRemoveTransfer, onClearFinished, onOpenReceiveDir)
             }
         }
+        if (showHelp) {
+            LanHelpDialog(strings = help, onDismiss = { showHelp = false })
+        }
     }
 }
 
 @Composable
 private fun DevicesTab(
     devices: List<UiDevice>,
-    onSendToDevice: (String) -> Unit = {},
-    onSendFolderToDevice: (String) -> Unit = {},
+    onSendToDevice: (String, String?) -> Unit = { _, _ -> },
+    onSendFolderToDevice: (String, String?) -> Unit = { _, _ -> },
     discoveryRunning: Boolean = true,
     fileServerRunning: Boolean = true,
+    localPairingCode: String = "",
     extra: TransferExtraStrings = transferExtraStrings(Strings.current.language),
+    lanToken: LanTokenStrings = lanTokenStrings(Strings.current.language),
 ) {
     val s = Strings.current
+    // 待输入配对码的目标：(设备, 是否发文件夹)
+    var pairingPrompt by remember { mutableStateOf<Pair<UiDevice, Boolean>?>(null) }
+    var codeCopied by remember { mutableStateOf(false) }
+
+    LaunchedEffect(codeCopied) {
+        if (codeCopied) {
+            kotlinx.coroutines.delay(AppConstants.COPY_FEEDBACK_MS)
+            codeCopied = false
+        }
+    }
 
     Card(colors = CardDefaults.cardColors(containerColor = FlowDownColors.Card)) {
         Column(Modifier.padding(16.dp)) {
@@ -175,6 +225,49 @@ private fun DevicesTab(
                             color = FlowDownColors.Warning,
                         )
                     }
+                    Spacer(Modifier.height(8.dp))
+                    if (localPairingCode.isNotBlank()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                lanToken.pairingCodeTitle,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = FlowDownColors.Foreground,
+                            )
+                            Spacer(Modifier.size(8.dp))
+                            // 等宽字体：6 位数字靠肉眼核对，比例字体的 0/O、1/l 容易看混
+                            Text(
+                                localPairingCode,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontFamily = FontFamily.Monospace,
+                                color = FlowDownColors.Primary,
+                            )
+                            IconButton(
+                                onClick = {
+                                    copyTextToClipboard(localPairingCode)
+                                    codeCopied = true
+                                },
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(
+                                    if (codeCopied) Icons.Default.CheckCircle else Icons.Default.ContentCopy,
+                                    contentDescription = lanToken.pairingCodeCopied,
+                                    tint = if (codeCopied) FlowDownColors.Green else FlowDownColors.MutedForeground,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                        Text(
+                            lanToken.pairingCodeDesc,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = FlowDownColors.MutedForeground,
+                        )
+                    } else {
+                        Text(
+                            lanToken.pairingCodeOff,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = FlowDownColors.MutedForeground,
+                        )
+                    }
                 }
                 CompactButton(text = s.refresh, onClick = {}, icon = Icons.Default.Refresh)
             }
@@ -191,13 +284,32 @@ private fun DevicesTab(
                         DeviceRow(
                             device,
                             extra = extra,
-                            onSendFile = { onSendToDevice(device.id) },
-                            onSendFolder = { onSendFolderToDevice(device.id) },
+                            lanToken = lanToken,
+                            onSendFile = {
+                                if (device.requiresPairing) pairingPrompt = device to false
+                                else onSendToDevice(device.id, null)
+                            },
+                            onSendFolder = {
+                                if (device.requiresPairing) pairingPrompt = device to true
+                                else onSendFolderToDevice(device.id, null)
+                            },
                         )
                     }
                 }
             }
         }
+    }
+
+    pairingPrompt?.let { (device, isFolder) ->
+        LanPairingDialog(
+            strings = lanToken,
+            deviceName = device.name,
+            onConfirm = { code ->
+                pairingPrompt = null
+                if (isFolder) onSendFolderToDevice(device.id, code) else onSendToDevice(device.id, code)
+            },
+            onDismiss = { pairingPrompt = null },
+        )
     }
 }
 
@@ -205,6 +317,7 @@ private fun DevicesTab(
 private fun DeviceRow(
     device: UiDevice,
     extra: TransferExtraStrings = transferExtraStrings(Strings.current.language),
+    lanToken: LanTokenStrings = lanTokenStrings(Strings.current.language),
     onSendFile: () -> Unit = {},
     onSendFolder: () -> Unit = {},
 ) {
@@ -259,6 +372,23 @@ private fun DeviceRow(
                 Text(device.ip, style = MaterialTheme.typography.bodySmall, color = FlowDownColors.MutedForeground)
                 Spacer(Modifier.size(8.dp))
                 Text(s.devicePort(device.port), style = MaterialTheme.typography.bodySmall, color = FlowDownColors.MutedForeground)
+                if (device.requiresPairing) {
+                    Spacer(Modifier.size(4.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Default.Lock,
+                            contentDescription = null,
+                            tint = FlowDownColors.Warning,
+                            modifier = Modifier.size(12.dp),
+                        )
+                        Spacer(Modifier.size(4.dp))
+                        Text(
+                            lanToken.deviceNeedsPairing,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = FlowDownColors.Warning,
+                        )
+                    }
+                }
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {

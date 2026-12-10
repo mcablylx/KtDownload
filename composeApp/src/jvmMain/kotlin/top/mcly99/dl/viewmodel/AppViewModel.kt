@@ -586,6 +586,11 @@ class AppViewModel {
         if (old == null || old.lanDiscoveryEnabled != newSettings.lanDiscoveryEnabled) {
             transfer.setDiscoveryEnabled(newSettings.lanDiscoveryEnabled)
         }
+        // 令牌开关要在启停服务之前下发：地址形态（带不带 /session?token=）取决于它，
+        // 服务启动后回写的 webServerUrl 才不会用错形态；9877 的配对校验也一并切换
+        if (old == null || old.lanRequireToken != newSettings.lanRequireToken) {
+            transfer.setLanRequireToken(newSettings.lanRequireToken)
+        }
         if (old == null ||
             old.lanServerEnabled != newSettings.lanServerEnabled ||
             old.lanServerPort != newSettings.lanServerPort
@@ -601,14 +606,14 @@ class AppViewModel {
         updateSettings(settings.copy(lanServerEnabled = enabled))
     }
 
-    fun sendToDevice(deviceId: String) {
+    fun sendToDevice(deviceId: String, pairingCode: String? = null) {
         val device = transfer.devices.find { it.id == deviceId } ?: return
-        transfer.sendFileToDevice(device)
+        transfer.sendFileToDevice(device, pairingCode)
     }
 
-    fun sendFolderToDevice(deviceId: String) {
+    fun sendFolderToDevice(deviceId: String, pairingCode: String? = null) {
         val device = transfer.devices.find { it.id == deviceId } ?: return
-        transfer.sendFolderToDevice(device)
+        transfer.sendFolderToDevice(device, pairingCode)
     }
 
     // ---- 传输历史：取消 / 移除 / 清空 / 打开接收目录（P1-23 之前这些能力全部没有入口）----

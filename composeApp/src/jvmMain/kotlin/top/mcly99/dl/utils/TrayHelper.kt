@@ -264,9 +264,9 @@ object TrayHelper {
             add(JMenuItem(labels.exit).apply {
                 font = CJK_UI_FONT
                 addActionListener {
-                    // 只移除托盘图标，退出流程交给 main.kt 的 exitApplication
-                    hideMenu()
-                    trayIcon = null
+                    // 必须真正从 SystemTray 移除：只把 trayIcon 置 null 的话，
+                    // 图标会一直留在右下角，直到进程消失（而退出流程恰恰可能卡住）
+                    remove()
                     onExit()
                 }
             })
@@ -362,9 +362,31 @@ object TrayHelper {
     }
 
     fun remove() {
-        try {
-            trayIcon?.let { SystemTray.getSystemTray().remove(it) }
-        } catch (_: Exception) {}
+        // 先把字段摘干净再动 AWT：这样即使清理被排到事件线程延后执行，
+        // 也不会误删 setup() 之后新装上去的图标。
+        val icon = trayIcon
+        val host = menuHost
+        val menu = visibleMenu
         trayIcon = null
+        menuHost = null
+        visibleMenu = null
+
+        val task = Runnable {
+            // AWT 托盘与 Swing 菜单都必须在事件线程上动；退出可能从协程线程发起
+            // （更新安装器），直接操作会偶发失效——图标就留在右下角了。
+            runCatching { menu?.let { if (it.isVisible) it.isVisible = false } }
+            runCatching { host?.let { if (it.isVisible) it.isVisible = false } }
+            // 残留的 JWindow 会让 AWT 继续持有显示资源，退出时表现为「进程还在 / 图标还在」
+            runCatching { host?.dispose() }
+            try {
+                icon?.let { SystemTray.getSystemTray().remove(it) }
+            } catch (_: Exception) {}
+        }
+        if (SwingUtilities.isEventDispatchThread()) {
+            task.run()
+        } else {
+            runCatching { SwingUtilities.invokeLater(task) }
+                .onFailure { AppLogger.warn("TrayHelper", "移除托盘图标失败: ${it.message}", it) }
+        }
     }
 }
