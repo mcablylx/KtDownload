@@ -216,6 +216,16 @@ object AppConstants {
     const val EXIT_FORCE_HALT_DELAY_MS = 4_000L
 
     /**
+     * 在线更新时，等待进程等本进程消失的上限。
+     *
+     * 安装器必须在本进程彻底退出后才能启动（否则文件被占用，覆盖失败）。正常情况下
+     * 退出只要几百毫秒，退出看门狗最坏 [EXIT_FORCE_HALT_DELAY_MS] 就会强杀；这里留出
+     * 更大余量，超时后仍然启动安装器 —— 宁可退化成「可能装不上」，也不能让用户点了更新
+     * 却什么都没发生。
+     */
+    const val UPDATE_INSTALLER_WAIT_TIMEOUT_MS = 30_000L
+
+    /**
      * 从托盘唤起窗口后，等窗口真正显示出来再置前的延时。
      *
      * 隐藏 → 显示时立刻 `toFront()` 会作用在还没 `setVisible(true)` 的窗口上，等于没调用；
