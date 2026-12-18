@@ -3,6 +3,7 @@ package top.mcly99.dl.engine.hls
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.runBlocking
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -12,6 +13,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.GZIPOutputStream
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -132,6 +134,26 @@ class HlsDownloaderTest {
         }
         assertNull(result.initSegment)
         assertEquals(setOf(1 to 3, 2 to 3, 3 to 3), progress.toSet())
+    }
+
+    @Test
+    fun gzip_encoded_playlist_is_decoded_before_parsing() = runBlocking {
+        val result = downloader().download(url("/gzip/index.m3u8"), File(tempDir, "gzip.hls"))
+
+        assertEquals(3, result.segments.size)
+        result.segments.forEachIndexed { i, file ->
+            assertContentEquals(plainSegments[i], file.readBytes())
+        }
+    }
+
+    @Test
+    fun decode_text_playlist_handles_plain_gzip_and_bomb() {
+        val text = "#EXTM3U\n#EXT-X-ENDLIST\n"
+        assertEquals(text, decodeTextPlaylist(text.toByteArray()))
+        assertEquals(text, decodeTextPlaylist(gzip(text.toByteArray())))
+        assertFailsWith<HlsException> {
+            decodeTextPlaylist(gzip(ByteArray(2_048) { 'a'.code.toByte() }), maxBytes = 1_024)
+        }
     }
 
     @Test
@@ -696,6 +718,16 @@ class HlsDownloaderTest {
         try {
             when {
                 path == "/plain/index.m3u8" -> respondText(exchange, mediaPlaylist(plainSegments.size))
+                // 部分 CDN 不请自来就回 gzip（甚至不带 Content-Encoding），浏览器能播，
+                // 下载器必须按魔数解压后再交给 M3u8Parser
+                path == "/gzip/index.m3u8" -> {
+                    exchange.responseHeaders.add("Content-Encoding", "gzip")
+                    exchange.responseHeaders.add("Content-Type", "application/vnd.apple.mpegurl")
+                    respond(exchange, gzip(mediaPlaylist(plainSegments.size).toByteArray()))
+                }
+                path == "/gzip/seg0.ts" -> respond(exchange, plainSegments[0])
+                path == "/gzip/seg1.ts" -> respond(exchange, plainSegments[1])
+                path == "/gzip/seg2.ts" -> respond(exchange, plainSegments[2])
                 path == "/plain/seg0.ts" -> respond(exchange, plainSegments[0])
                 path == "/plain/seg1.ts" -> respond(exchange, plainSegments[1])
                 path == "/plain/seg2.ts" -> respond(exchange, plainSegments[2])
@@ -956,6 +988,12 @@ class HlsDownloaderTest {
 
     private fun respondText(exchange: HttpExchange, text: String) =
         respond(exchange, text.toByteArray())
+
+    private fun gzip(bytes: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream()
+        GZIPOutputStream(out).use { it.write(bytes) }
+        return out.toByteArray()
+    }
 
     private fun respond(exchange: HttpExchange, bytes: ByteArray, status: Int = 200) {
         exchange.sendResponseHeaders(status, bytes.size.toLong())

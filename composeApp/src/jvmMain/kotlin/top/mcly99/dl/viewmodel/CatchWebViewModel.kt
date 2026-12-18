@@ -97,7 +97,7 @@ class CatchWebViewModel(
     private val sizeProbe: MediaSizeProbe = MediaSizeProbe(HttpProbe(proxyProvider = proxyProvider)),
     private val sizeProbeEnabled: () -> Boolean = { false },
     private val browserCapture: BrowserCapture? = null,
-    private val deepCatchEnabled: () -> Boolean = { false },
+    private val deepCatchEnabled: () -> Boolean = { true },
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.Main + SupervisorJob()),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val extractDispatcher: CoroutineDispatcher = Dispatchers.Default,

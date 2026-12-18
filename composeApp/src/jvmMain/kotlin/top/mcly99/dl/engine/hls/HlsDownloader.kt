@@ -19,6 +19,7 @@ import top.mcly99.dl.engine.ThrottledInputStream
 import top.mcly99.dl.utils.AppConstants
 import top.mcly99.dl.utils.AppLogger
 import top.mcly99.dl.utils.formatBytes
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
@@ -34,6 +35,7 @@ import java.nio.file.StandardCopyOption
 import java.security.GeneralSecurityException
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.zip.GZIPInputStream
 
 /**
  * HLS 下载结果：交给合成层（T3）的文件清单。
@@ -411,7 +413,7 @@ class HlsDownloader(
 
     private suspend fun fetchText(url: String, tracker: ConnectionTracker): FetchedText {
         val fetched = fetchBytes("播放列表", url, maxBytes = PLAYLIST_MAX_BYTES, tracker = tracker)
-        return FetchedText(String(fetched.bytes, Charsets.UTF_8), fetched.finalUrl)
+        return FetchedText(decodeTextPlaylist(fetched.bytes), fetched.finalUrl)
     }
 
     /**
@@ -821,6 +823,41 @@ class HlsDownloader(
 
         val DEFAULT_RETRY_DELAYS_MS = listOf(1_000L, 2_000L, 4_000L)
     }
+}
+
+/**
+ * 播放列表文本解码：**按 gzip 魔数识别并解压**，不能用 `Content-Encoding` 头判断。
+ *
+ * 实测某些 CDN（如带 `wsSecret` 签名的 m3u8）客户端没请求压缩也照样回 gzip，
+ * 且不总是带 `Content-Encoding` 头；`HttpURLConnection` 不会替我们解压，
+ * 直接 `String(bytes, UTF_8)` 会得到 `1f 8b` 开头的乱码，解析时报错「缺少 #EXTM3U 头」。
+ * 浏览器会自动解压，所以「网页能播、下载器说不是 m3u8」就是这个原因。
+ *
+ * 解压后仍受 [HlsDownloader.PLAYLIST_MAX_BYTES] 限制，防止 gzip 炸弹撑爆内存。
+ */
+internal fun decodeTextPlaylist(
+    bytes: ByteArray,
+    // 与 HlsDownloader.PLAYLIST_MAX_BYTES 一致（伴生对象私有，这里写同值）
+    maxBytes: Long = 8L * 1024 * 1024,
+): String {
+    if (bytes.size < 2 || bytes[0] != 0x1F.toByte() || bytes[1] != 0x8B.toByte()) {
+        return String(bytes, Charsets.UTF_8)
+    }
+    val out = ByteArrayOutputStream()
+    GZIPInputStream(ByteArrayInputStream(bytes)).use { gzip ->
+        val buffer = ByteArray(8 * 1024)
+        var total = 0L
+        while (true) {
+            val n = gzip.read(buffer)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) {
+                throw HlsException("播放列表解压后超过大小上限（${formatBytes(maxBytes)}）")
+            }
+            out.write(buffer, 0, n)
+        }
+    }
+    return String(out.toByteArray(), Charsets.UTF_8)
 }
 
 /**

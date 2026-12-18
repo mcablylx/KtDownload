@@ -23,6 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import top.mcly99.dl.model.ViewType
+import top.mcly99.dl.theme.catchWebExtraStrings
 import top.mcly99.dl.theme.FlowDownColors
 import top.mcly99.dl.theme.FlowDownTheme
 import top.mcly99.dl.theme.LocalStrings
@@ -33,6 +34,7 @@ import top.mcly99.dl.theme.removeTaskStrings
 import top.mcly99.dl.theme.shutdownStrings
 import top.mcly99.dl.theme.updateStrings
 import top.mcly99.dl.utils.AppLogger
+import top.mcly99.dl.utils.copyTextToClipboard
 import top.mcly99.dl.ui.components.AddTaskDialog
 import top.mcly99.dl.ui.components.CatchWebHeaderState
 import top.mcly99.dl.ui.components.CatchWebScreen
@@ -90,6 +92,7 @@ fun AppNew(
     val shutdownText = shutdownStrings(settings.language)
     val removeTaskText = removeTaskStrings(settings.language)
     val updateText = updateStrings(settings.language)
+    val catchWebExtra = catchWebExtraStrings(settings.language)
 
     // 启动后延迟做一次后台更新检查（开关在 VM 内判断），只在发现新版本时打扰用户
     LaunchedEffect(Unit) {
@@ -198,10 +201,15 @@ fun AppNew(
                                     notice = viewModel.catchWeb.notice,
                                     onDownload = viewModel.catchWeb::download,
                                     onPlay = viewModel::playCandidate,
+                                    onCopyLink = {
+                                        copyTextToClipboard(it.url)
+                                        viewModel.showToast(catchWebExtra.copied)
+                                    },
                                     onRemove = { viewModel.catchWeb.removeCandidate(it.url) },
                                     onDownloadAll = viewModel.catchWeb::downloadAll,
                                     onCancel = viewModel.catchWeb::cancel,
                                     modifier = Modifier.fillMaxSize(),
+                                    extra = catchWebExtra,
                                 )
 
                                 ViewType.CloudDrive -> CloudDriveScreen(

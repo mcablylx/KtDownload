@@ -256,7 +256,7 @@ fun SettingsScreen(
                 SwitchRow(s.probeMediaSize, s.probeMediaSizeDesc, settings.probeMediaSize) {
                     onUpdate(settings.copy(probeMediaSize = it))
                 }
-                // 深度抓取要真的起浏览器，默认关闭；开启后每次抓取会多等 5~15 秒。
+                // 深度抓取默认开启：纯 JS 页面只有它能抓到；每次抓取会多等 5~15 秒。
                 // 没装浏览器时开关直接禁用（显示真实值，只是不能改）：开着它只会让每次抓取白跑一趟（v7-P3-2）
                 SwitchRow(
                     title = s.deepCatch,

@@ -63,6 +63,7 @@ import top.mcly99.dl.APP_VERSION
 import top.mcly99.dl.utils.getClipboardUrl
 import top.mcly99.dl.utils.isSelfCopied
 import java.net.Proxy
+import java.nio.file.Path
 import java.nio.file.Paths
 import java.util.concurrent.ConcurrentHashMap
 
@@ -631,15 +632,20 @@ class AppViewModel {
     }
 
     fun addDownloads(urls: List<String>, customName: String?, savePath: String, threads: Int) {
+        if (urls.isEmpty()) return
+        // 用户在「添加任务」对话框里改的保存路径，同时成为新的默认下载路径。
+        // 否则下次打开对话框又用 settings.downloadPath 初始化，看起来像「路径存不住」。
+        // 走 updateSettings 而不是单独写文件：引擎默认目录、传输接收目录和持久化会一起更新。
+        val prepared = runCatching { ensureUsableDownloadDir(savePath) }
+        if (prepared.isSuccess && savePath.isNotBlank()) {
+            val newPath = prepared.getOrThrow().toString()
+            if (newPath != settings.downloadPath) {
+                updateSettings(settings.copy(downloadPath = newPath))
+            }
+        }
         urls.forEachIndexed { index, url ->
             runCatching {
-                val dir = Paths.get(savePath)
-                if (dir.toFile().exists() && !dir.toFile().isDirectory) {
-                    throw IllegalArgumentException("保存路径不是文件夹：$savePath")
-                }
-                if (!dir.toFile().mkdirs() && !dir.toFile().isDirectory) {
-                    throw IllegalStateException("无法创建保存目录：$savePath")
-                }
+                val dir = prepared.getOrThrow()
                 // 目录先建好，引擎只把已存在的目录当作目录；自定义名称同样要清洗
                 val path = if (index == 0 && !customName.isNullOrBlank()) {
                     dir.resolve(sanitizeDownloadFileName(customName, extractFileName(url)))
@@ -837,3 +843,21 @@ class AppViewModel {
  */
 internal fun enqueueFailureMessage(e: Throwable, fallback: String): String =
     e.message?.takeIf { it.isNotBlank() } ?: fallback
+
+/**
+ * 校验并准备「添加任务」对话框里填写的保存目录；不存在时创建。
+ *
+ * 与原先写在 addDownloads 里的校验口径一致（同一个异常文案），但抽成独立函数，
+ * 让「路径有效才回写默认下载目录」这条规则有测试入口。路径指向文件或无法创建时
+ * 抛异常，由 [AppViewModel.reportEnqueueFailure] 的双通道提示用户。
+ */
+internal fun ensureUsableDownloadDir(savePath: String): Path {
+    val dir = Paths.get(savePath.trim())
+    if (dir.toFile().exists() && !dir.toFile().isDirectory) {
+        throw IllegalArgumentException("保存路径不是文件夹：$savePath")
+    }
+    if (!dir.toFile().mkdirs() && !dir.toFile().isDirectory) {
+        throw IllegalStateException("无法创建保存目录：$savePath")
+    }
+    return dir
+}

@@ -121,7 +121,7 @@ MDM 使用 **GPL-3.0-or-later**，本项目使用 **AGPL-3.0**。两者理论上
 - 过滤非媒体地址与 `.ts` / `.m4s` 分片，按完整 URL 去重，结果按 m3u8 > mp4 > 其它排序，最多 200 条。
 - iframe 最多跟随一层、最多 3 个；主页面有可播结果时不再跟 iframe。
 - 每条结果记住来源页面地址，下载时作为 `Referer` 贯穿探测、分块与 HLS 分片请求。
-- 可选“探测文件大小”：按 4 并发 HEAD / Range 获取体积；可选“深度抓取”：用本机 Chrome / Edge 经 CDP 监听真实网络请求，拿到运行时签名地址与当次会话 Cookie。
+- 可选“探测文件大小”：按 4 并发 HEAD / Range 获取体积；“深度抓取”默认开启：用本机 Chrome / Edge 经 CDP 监听真实网络请求，拿到运行时签名地址与当次会话 Cookie；可在设置里关闭退回纯静态解析。
 - 深度抓取的会话 Cookie 不写磁盘；任务重启后提示重新抓取，而不是发起注定失败的请求。
 - 身份头按来源区分：抓网页任务使用浏览器 UA，手动添加任务自报 `KtDownload/<版本号>`（取自 `appVersion`）；跳转不同 host 时不携带 Cookie。
 
@@ -264,7 +264,7 @@ bash package-macos.sh
 
 1. **添加下载任务**：在顶部输入框粘贴 HTTP/HTTPS 直链或 m3u8 地址，也可从剪贴板自动填入；设置文件名、保存目录和线程数后确认。
 2. **管理下载**：侧边栏按全部 / 进行中 / 已完成筛选；列表中可暂停、继续、取消、删除、打开所在目录，批量操作在工具栏中。
-3. **抓网页**：进入“工具 → 抓网页”，粘贴页面地址。默认静态解析；若站点地址由 JavaScript 生成，在设置中打开“深度抓取”。
+3. **抓网页**：进入“工具 → 抓网页”，粘贴页面地址。默认先静态解析、再自动用本机浏览器做一次深度抓取；纯前端渲染的站点也能抓到，可在设置中关闭“深度抓取”。
 4. **在线播放**：抓到 m3u8 / mp4 后点击播放；多档位时可在播放页切换清晰度，`Esc` 返回列表。
 5. **我的网盘**：左侧选择平台，未登录时点击“登录该平台”在应用内浏览器完成登录；登录后浏览文件、勾选后进行下载、删除、移动、分享或转存。
 6. **局域网发送**：在设备列表中选择目标设备，选择文件或文件夹发送；设备发现开关在设置页即时生效。
@@ -294,7 +294,7 @@ bash package-macos.sh
 | `lanDiscoveryEnabled` | Boolean | `true` | UDP 设备发现开关 |
 | `keepHlsSegments` | Boolean | `false` | 合成成功后保留 HLS 分片目录 |
 | `probeMediaSize` | Boolean | `false` | 抓网页后并发探测每条结果大小 |
-| `deepCatchEnabled` | Boolean | `false` | 深度抓取，需本机 Chrome / Edge，无内核时自动降级 |
+| `deepCatchEnabledV2` | Boolean | `true` | 深度抓取（默认开），需本机 Chrome / Edge，无内核时自动降级；旧键 `deepCatchEnabled` 已不再读取 |
 
 默认下载目录：Windows 优先 `D:\download`，否则 `%USERPROFILE%\Downloads`；macOS / Linux 为 `~/Downloads`。
 
@@ -371,7 +371,7 @@ KtDownload/
 1. 不支持 BT：`magnet:` 与 `.torrent` 会在 UI 与引擎两层被拒绝。
 2. HLS 不支持直播流、SAMPLE-AES、DRM `KEYFORMAT`、加密的 `#EXT-X-MAP` 与多个不同初始化段；分片、播放列表大小与数量均有上限。
 3. macOS 内置 FFmpeg 为 universal 二进制（Intel x86_64 与 Apple Silicon 均可原生运行）；若预置归档缺失、脚本回退到本机源码编译，则只覆盖当前编译机架构，需自行指定 FFmpeg 路径。
-4. 抓网页默认不执行 JavaScript；深度抓取依赖本机 Chrome / Edge，且 `blob:`（MSE）地址、登录态播放内核的 Cookie 仍有边界。
+4. 抓网页默认会执行页面 JavaScript（深度抓取）；该功能依赖本机 Chrome / Edge，且 `blob:`（MSE）地址、登录态播放内核的 Cookie 仍有边界，可在设置里关闭。
 5. 在线观看不支持 DRM；高码率 4K 播放会吃力；播放器随包增加约 46 MB 体积。
 6. 单线程续传依赖本地文件长度，服务器忽略 Range 时会从头写入。
 7. 代理仅支持 HTTP，不支持 SOCKS 与代理认证；libvlc 未接入代理设置。

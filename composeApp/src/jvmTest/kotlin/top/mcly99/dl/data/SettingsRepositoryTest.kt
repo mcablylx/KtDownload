@@ -205,4 +205,34 @@ class SettingsRepositoryTest {
         val props = Properties().apply { setProperty("lanRequireToken", "no") }
         assertTrue(SettingsRepository.fromProperties(props).lanRequireToken)
     }
+
+    // ------------------------------------------------ 深度抓取默认开启
+
+    @Test
+    fun deep_catch_is_on_by_default_and_round_trips() {
+        assertTrue(SettingsRepository.fromProperties(Properties()).deepCatchEnabled)
+
+        val saved = SettingsRepository.toProperties(AppSettings())
+        assertEquals("true", saved.getProperty("deepCatchEnabledV2"))
+        assertTrue(SettingsRepository.fromProperties(saved).deepCatchEnabled)
+
+        val off = AppSettings(deepCatchEnabled = false)
+        val offSaved = SettingsRepository.toProperties(off)
+        assertEquals("false", offSaved.getProperty("deepCatchEnabledV2"))
+        assertFalse(SettingsRepository.fromProperties(offSaved).deepCatchEnabled)
+    }
+
+    @Test
+    fun legacy_deep_catch_flag_is_ignored_so_existing_users_get_the_new_default() {
+        // 老版本把 false 写进了 deepCatchEnabled；升级后不能再拿它挡住新的默认开启
+        val legacy = Properties().apply { setProperty("deepCatchEnabled", "false") }
+        assertTrue(SettingsRepository.fromProperties(legacy).deepCatchEnabled)
+        assertFalse(SettingsRepository.toProperties(AppSettings()).containsKey("deepCatchEnabled"))
+    }
+
+    @Test
+    fun malformed_deep_catch_flag_falls_back_to_the_default() {
+        val props = Properties().apply { setProperty("deepCatchEnabledV2", "yes") }
+        assertTrue(SettingsRepository.fromProperties(props).deepCatchEnabled)
+    }
 }

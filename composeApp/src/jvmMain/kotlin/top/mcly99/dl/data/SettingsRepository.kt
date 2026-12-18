@@ -57,7 +57,12 @@ object SettingsRepository {
     private const val KEY_LAN_REQUIRE_TOKEN = "lanRequireToken"
     private const val KEY_KEEP_HLS_SEGMENTS = "keepHlsSegments"
     private const val KEY_PROBE_MEDIA_SIZE = "probeMediaSize"
-    private const val KEY_DEEP_CATCH = "deepCatchEnabled"
+    /**
+     * 深度抓取开关。改名做一次性迁移：旧配置里写了 `deepCatchEnabled=false` 的用户升级后
+     * 也该默认开启（纯 JS 页面只有这条链路能抓到），所以老键不再读取；用户此后主动关闭
+     * 会写入新键 `deepCatchEnabledV2=false`，下次启动照常保留用户的选择。
+     */
+    private const val KEY_DEEP_CATCH = "deepCatchEnabledV2"
     /** 自动检查更新：默认开，旧配置没有此键时按开启处理 */
     private const val KEY_AUTO_CHECK_UPDATE = "autoCheckUpdate"
 

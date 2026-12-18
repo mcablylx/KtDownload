@@ -1,8 +1,10 @@
 package top.mcly99.dl.viewmodel
 
 import java.io.File
+import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -62,6 +64,30 @@ class UiFixesContractTest {
             src.contains("withContext(Dispatchers.IO) { getClipboardUrl() }"),
             "AWT 剪贴板是同步阻塞调用，不能留在 Main 协程里",
         )
+    }
+
+    @Test
+    fun add_task_dialog_path_is_saved_as_the_new_default_download_path() {
+        val src = readSource("viewmodel/AppViewModel.kt")
+        val body = src.substringAfter("fun addDownloads(", "")
+            .substringBefore("\n    }", "")
+        assertTrue(
+            body.contains("updateSettings(settings.copy(downloadPath ="),
+            "添加任务时改的路径必须回写设置，否则下次打开对话框又变回默认路径",
+        )
+        assertTrue(body.contains("ensureUsableDownloadDir(savePath)"), "无效路径不该被保存为默认目录")
+    }
+
+    @Test
+    fun usable_download_dir_is_prepared_and_invalid_paths_rejected() {
+        val base = Files.createTempDirectory("dl-path-")
+        val nested = base.resolve("nested").resolve("downloads")
+        assertEquals(nested, ensureUsableDownloadDir("  ${nested}  "))
+        assertTrue(Files.isDirectory(nested), "保存目录应被创建")
+
+        val file = base.resolve("a-file")
+        Files.writeString(file, "x")
+        assertFailsWith<IllegalArgumentException> { ensureUsableDownloadDir(file.toString()) }
     }
 
     @Test

@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.PlayArrow
@@ -39,9 +40,11 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import top.mcly99.dl.engine.web.MediaCandidate
 import top.mcly99.dl.engine.web.MediaKind
+import top.mcly99.dl.theme.CatchWebExtraStrings
 import top.mcly99.dl.theme.FlowDownColors
 import top.mcly99.dl.theme.FlowDownTheme
 import top.mcly99.dl.theme.Strings
+import top.mcly99.dl.theme.catchWebExtraStrings
 import top.mcly99.dl.utils.formatBytes
 import top.mcly99.dl.viewmodel.CatchWebNotice
 import top.mcly99.dl.viewmodel.CatchWebState
@@ -56,6 +59,7 @@ import top.mcly99.dl.viewmodel.FailureReason
  * @param addedUrls 已加入下载的地址，对应行的按钮变「已加入」
  * @param sizes 地址 → 文件字节数；「探测文件大小」关闭时为空，行内就不显示大小
  * @param onPlay 在线观看；只对 [MediaKind.canPlay] 的类型给按钮
+ * @param onCopyLink 复制这一条的完整下载地址（含签名参数）到剪贴板
  * @param onRemove 移除这一条候选；只影响列表，不影响已加入的下载任务
  */
 @Composable
@@ -66,10 +70,12 @@ fun CatchWebScreen(
     notice: CatchWebNotice?,
     onDownload: (MediaCandidate) -> Unit,
     onPlay: (MediaCandidate) -> Unit,
+    onCopyLink: (MediaCandidate) -> Unit,
     onRemove: (MediaCandidate) -> Unit,
     onDownloadAll: () -> Unit,
     onCancel: () -> Unit,
     modifier: Modifier = Modifier,
+    extra: CatchWebExtraStrings = catchWebExtraStrings(Strings.current.language),
 ) {
     val s = Strings.current
     Column(modifier.fillMaxSize()) {
@@ -147,7 +153,9 @@ fun CatchWebScreen(
                             size = sizes[candidate.url],
                             onDownload = onDownload,
                             onPlay = onPlay,
+                            onCopyLink = onCopyLink,
                             onRemove = onRemove,
+                            extra = extra,
                         )
                         Box(
                             Modifier
@@ -217,7 +225,9 @@ private fun CandidateRow(
     size: Long?,
     onDownload: (MediaCandidate) -> Unit,
     onPlay: (MediaCandidate) -> Unit,
+    onCopyLink: (MediaCandidate) -> Unit,
     onRemove: (MediaCandidate) -> Unit,
+    extra: CatchWebExtraStrings = catchWebExtraStrings(Strings.current.language),
 ) {
     val s = Strings.current
     Row(
@@ -255,6 +265,16 @@ private fun CandidateRow(
             )
             Spacer(Modifier.width(12.dp))
         }
+        // 复制完整地址（含 wsSecret 等签名 query）：单行省略显示时手选很容易漏参数
+        IconButton(onClick = { onCopyLink(candidate) }, modifier = Modifier.size(36.dp)) {
+            Icon(
+                Icons.Default.ContentCopy,
+                contentDescription = extra.copyLink,
+                tint = FlowDownColors.MutedForeground,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        Spacer(Modifier.width(4.dp))
         // 播放按钮只给 m3u8 / mp4：判定收在 MediaKind.canPlay 一处，
         // 将来放开 flv/mkv 只改枚举，不动这里
         if (candidate.kind.canPlay) {
@@ -372,6 +392,7 @@ private fun PreviewCatchWebSuccess() {
                 notice = null,
                 onDownload = {},
                 onPlay = {},
+                onCopyLink = {},
                 onRemove = {},
                 onDownloadAll = {},
                 onCancel = {},
@@ -385,14 +406,15 @@ private fun PreviewCatchWebSuccess() {
 private fun PreviewCatchWebStates() {
     FlowDownTheme {
         Row(Modifier.size(900.dp, 300.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Box(Modifier.weight(1f)) { CatchWebScreen(CatchWebState.Idle, emptySet(), emptyMap(), null, {}, {}, {}, {}, {}) }
-            Box(Modifier.weight(1f)) { CatchWebScreen(CatchWebState.Loading, emptySet(), emptyMap(), null, {}, {}, {}, {}, {}) }
+            Box(Modifier.weight(1f)) { CatchWebScreen(CatchWebState.Idle, emptySet(), emptyMap(), null, {}, {}, {}, {}, {}, {}) }
+            Box(Modifier.weight(1f)) { CatchWebScreen(CatchWebState.Loading, emptySet(), emptyMap(), null, {}, {}, {}, {}, {}, {}) }
             Box(Modifier.weight(1f)) {
                 CatchWebScreen(
                     CatchWebState.Failed(FailureReason.HttpError, httpCode = 403),
                     emptySet(),
                     emptyMap(),
                     null,
+                    {},
                     {},
                     {},
                     {},
