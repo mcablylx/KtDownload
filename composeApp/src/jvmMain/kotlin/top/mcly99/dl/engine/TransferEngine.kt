@@ -116,6 +116,21 @@ class TransferEngine(
     private val activeSockets = ConcurrentHashMap<String, Socket>()
 
     /**
+     * 一次文件夹发送会因单连接文件数上限拆成多个 TCP 连接。
+     * 同一 sessionId 的顶层文件夹避让结果必须跨连接复用，否则第二批会被接收端
+     * 另存为 `folder(1)`，同一个文件夹被拆散。超过超时时间自动回收，避免长期堆积。
+     */
+    private data class SessionFolders(
+        val names: MutableMap<String, String> = ConcurrentHashMap(),
+        @Volatile var lastSeen: Long = System.currentTimeMillis(),
+    )
+
+    private val sessionFolders = ConcurrentHashMap<String, SessionFolders>()
+
+    /** v2 握手结果：sessionId 为空表示旧版发送端，回退到单连接内的避让表 */
+    private data class ReceiverHandshakeResult(val ok: Boolean, val sessionId: String? = null)
+
+    /**
      * 局域网接收的配对 token（P1-09）。
      *
      * 空串 = 不启用认证（保持旧协议，供未接线的场景与旧版本互操作）；
@@ -379,6 +394,7 @@ class TransferEngine(
             // P1-09 / P2-03：已 accept 的连接此前一律不关，只靠 soTimeout 兜底；现在显式关闭
             acceptedSockets.forEach { closeQuietly(it, "TransferEngine") }
             acceptedSockets.clear()
+            sessionFolders.clear()
         }
     }
     
@@ -560,7 +576,14 @@ class TransferEngine(
     private fun checkDeviceTimeout() {
         val now = System.currentTimeMillis()
         val lostDevices = mutableListOf<String>()
-        
+
+        // 文件夹分批发送只跨几秒；超时后的会话映射没必要继续占内存
+        sessionFolders.entries.toList().forEach { (key, session) ->
+            if (now - session.lastSeen > AppConstants.DEVICE_TIMEOUT_MS) {
+                sessionFolders.remove(key)
+            }
+        }
+
         discoveredDevices.forEach { (id, device) ->
             if (now - device.lastSeen > AppConstants.DEVICE_TIMEOUT_MS) {
                 lostDevices.add(id)
@@ -679,23 +702,34 @@ class TransferEngine(
             val firstLine = readHeaderLine(bufferedInput) ?: return
             // 免配对时首行可能就是一个 FILE| 头（旧发送端直接开传），不能当握手行吃掉
             var pendingHeader: String? = null
-            if (firstLine.startsWith(HELLO_PREFIX)) {
-                if (!performV2Handshake(socket, bufferedInput, remoteIp)) return
+            val handshake = if (firstLine.startsWith(HELLO_PREFIX)) {
+                performV2Handshake(socket, bufferedInput, remoteIp, firstLine)
             } else if (authRequired()) {
                 if (!verifyLegacyAuth(firstLine, remoteIp)) return
+                ReceiverHandshakeResult(true)
             } else if (firstLine.startsWith(AUTH_PREFIX)) {
                 // 配对已关闭：旧发送端仍然会带 AUTH 行，这里直接吃掉
                 AppLogger.debug("TransferEngine", "配对已关闭，忽略来源 $remoteIp 的 AUTH 行")
+                ReceiverHandshakeResult(true)
             } else {
                 pendingHeader = firstLine
+                ReceiverHandshakeResult(true)
             }
+            if (!handshake.ok) return
             socket.soTimeout = AppConstants.SOCKET_TIMEOUT_MS
 
             val dir = receiveDir.apply { mkdirs() }
             val buffer = ByteArray(AppConstants.TRANSFER_BUFFER_SIZE)
-            // 同一连接（同一批发送）内顶层文件夹只解析一次，否则第二个文件会因
-            // “同名文件夹已存在”被另存为 xxx(1)
-            val folderNames = HashMap<String, String>()
+            // 同一 sessionId 的多个连接共享顶层文件夹避让表；旧发送端没有 sessionId，
+            // 继续用单连接内的局部表，行为与之前一致。
+            val folderNames: MutableMap<String, String> = if (handshake.sessionId != null) {
+                val key = "$remoteIp|${handshake.sessionId}"
+                val session = sessionFolders.getOrPut(key) { SessionFolders() }
+                session.lastSeen = System.currentTimeMillis()
+                session.names
+            } else {
+                HashMap()
+            }
             // 一条连接内的累计字节与文件数：防止「大量小文件」绕开单文件上限
             var connectionBytes = 0L
             var fileCount = 0
@@ -758,25 +792,40 @@ class TransferEngine(
     }
 
     /**
-     * v2 握手：发送端发 `HELLO|...` → 这里回 `CHALLENGE|<nonce>` 或 `READY` →
+     * v2 握手：发送端发 `HELLO|本机ID|本机名|sessionId` → 这里回 `CHALLENGE|<nonce>` 或 `READY` →
      * 发送端回 `AUTH|<HMAC-SHA256(配对码, nonce)>` → 这里回 `READY` / `DENIED`。
+     *
+     * sessionId 是本次「文件夹发送」的唯一标识。因为单连接最多收 64 个文件，
+     * 发送端会按 64 个文件拆成多个 TCP 连接；接收端靠 sessionId 让这些连接
+     * 复用同一个顶层文件夹避让表，避免同一个文件夹被拆成 `folder` / `folder(1)`。
+     * 旧发送端没有第四段，返回 null，继续走单连接局部表。
      *
      * 不要求配对时直接 `READY`，不发挑战 —— 这样「关掉开关」之后同网段任何设备
      * 都能直接发文件进来（与网页上传开关关闭后的行为一致）。
      */
-    private fun performV2Handshake(socket: Socket, input: InputStream, remoteIp: String): Boolean {
+    private fun performV2Handshake(
+        socket: Socket,
+        input: InputStream,
+        remoteIp: String,
+        helloLine: String,
+    ): ReceiverHandshakeResult {
+        val sessionId = helloLine
+            .removePrefix(HELLO_PREFIX)
+            .split('|')
+            .getOrNull(2)
+            ?.takeIf { it.isNotBlank() }
         val writer = BufferedWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8))
         if (!authRequired()) {
             writer.write("$READY_LINE\n")
             writer.flush()
-            return true
+            return ReceiverHandshakeResult(true, sessionId)
         }
         val now = System.currentTimeMillis()
         if (authLockRemaining(remoteIp, now) > 0) {
             AppLogger.warn("TransferEngine", "拒绝接收：来源 $remoteIp 配对失败次数过多，暂时锁定")
             writer.write("$DENIED_LINE\n")
             writer.flush()
-            return false
+            return ReceiverHandshakeResult(false, sessionId)
         }
         val nonce = newNonce()
         writer.write("$CHALLENGE_PREFIX$nonce\n")
@@ -797,12 +846,12 @@ class TransferEngine(
             AppLogger.warn("TransferEngine", "拒绝接收：配对校验未通过（来源 $remoteIp）")
             writer.write("$DENIED_LINE\n")
             writer.flush()
-            return false
+            return ReceiverHandshakeResult(false, sessionId)
         }
         clearAuthFailure(remoteIp)
         writer.write("$READY_LINE\n")
         writer.flush()
-        return true
+        return ReceiverHandshakeResult(true, sessionId)
     }
 
     /**
@@ -1045,6 +1094,36 @@ class TransferEngine(
     )
 
     /**
+     * 按接收端单连接上限切分文件。
+     *
+     * 接收端硬限制：一条 TCP 连接最多 [AppConstants.MAX_TRANSFER_FILES_PER_CONNECTION] 个文件、
+     * 累计不超过 [AppConstants.MAX_TRANSFER_REQUEST_BYTES]。发送端必须先按这两个上限分批，
+     * 否则第 65 个文件会被对端直接断连，表现为 Broken pipe。
+     *
+     * 暴露成 internal 是为了单测能直接验证 185 个文件会被切成 64/64/57 三批。
+     */
+    internal fun splitFilesForTransfer(files: List<OutgoingFile>): List<List<OutgoingFile>> {
+        if (files.isEmpty()) return emptyList()
+        val batches = mutableListOf<List<OutgoingFile>>()
+        val current = mutableListOf<OutgoingFile>()
+        var currentBytes = 0L
+        for (entry in files) {
+            val size = entry.file.length()
+            val countFull = current.size >= AppConstants.MAX_TRANSFER_FILES_PER_CONNECTION
+            val bytesFull = currentBytes + size > AppConstants.MAX_TRANSFER_REQUEST_BYTES
+            if (current.isNotEmpty() && (countFull || bytesFull)) {
+                batches += current.toList()
+                current.clear()
+                currentBytes = 0L
+            }
+            current += entry
+            currentBytes += size
+        }
+        if (current.isNotEmpty()) batches += current.toList()
+        return batches
+    }
+
+    /**
      * 带配对码的多文件发送，返回详细结果。
      *
      * @param pairingCode 用户在界面上输入的对方配对码；对端不要求配对时传 null 即可
@@ -1059,87 +1138,106 @@ class TransferEngine(
         var socket: Socket? = null
         var isCancelled = false
         val totalSize = files.sumOf { it.file.length() }
+        val batches = splitFilesForTransfer(files)
         val buffer = ByteArray(AppConstants.TRANSFER_BUFFER_SIZE)
+        // 一次文件夹发送共用一个 sessionId：多批文件落回同一个顶层文件夹
+        val sessionId = java.util.UUID.randomUUID().toString()
+        var totalBytes = 0L
+        var lastSpeedUpdate = System.currentTimeMillis()
+        var lastBytes = 0L
+
+        AppLogger.info(
+            "TransferEngine",
+            "开始发送: ${files.size} 个文件, 共 $totalSize bytes，分 ${batches.size} 批",
+        )
 
         return try {
-            val handshake = handshake(targetDevice, taskId, pairingCode)
-            val conn = when (handshake) {
-                is Handshake.Ready -> handshake.conn
-                Handshake.Cancelled -> return SendOutcome.CANCELLED
-                Handshake.PairingRequired -> {
-                    AppLogger.warn("TransferEngine", "对端要求配对码，本次发送未提供")
-                    return SendOutcome.PAIRING_REQUIRED
-                }
-                Handshake.PairingRejected -> {
-                    AppLogger.warn("TransferEngine", "配对码不符，对端拒绝接收")
-                    return SendOutcome.PAIRING_REJECTED
-                }
-                is Handshake.Failed -> {
-                    AppLogger.warn("TransferEngine", "发送文件失败: ${handshake.cause?.message}", handshake.cause)
-                    return SendOutcome.FAILED
-                }
-            }
-            val s = conn.socket
-            socket = s
-            val writer = conn.writer
-            val outputStream = conn.output
-
-            var totalBytes = 0L
-            var lastSpeedUpdate = System.currentTimeMillis()
-            var lastBytes = 0L
-
-            AppLogger.info("TransferEngine", "开始发送: ${files.size} 个文件, 共 $totalSize bytes")
-
-            for (entry in files) {
-                // 取消检查：协程被取消、或 Socket 已被 cancelSend() 关闭
-                if (!currentCoroutineContext().isActive || s.isClosed) {
+            for ((batchIndex, batch) in batches.withIndex()) {
+                if (!currentCoroutineContext().isActive) {
                     isCancelled = true
                     break
                 }
 
-                // 元信息用 UTF-8 写入，避免中文文件名乱码
-                writer.write("FILE|${entry.remotePath}|${entry.file.length()}\n")
-                writer.flush()
-
-                FileInputStream(entry.file).use { inputStream ->
-                    val bufferedInput = BufferedInputStream(inputStream, AppConstants.TRANSFER_BUFFER_SIZE)
-                    while (true) {
-                        val bytesRead = bufferedInput.read(buffer)
-                        if (bytesRead == -1) break
-                        if (!currentCoroutineContext().isActive || s.isClosed) {
-                            isCancelled = true
-                            break
-                        }
-
-                        outputStream.write(buffer, 0, bytesRead)
-                        totalBytes += bytesRead
-
-                        // 每隔一定时间更新进度和速度（瞬时速度 = 本区间增量 / 区间时长）
-                        val now = System.currentTimeMillis()
-                        if (now - lastSpeedUpdate >= AppConstants.SPEED_UPDATE_INTERVAL_MS) {
-                            val interval = (now - lastSpeedUpdate).coerceAtLeast(1L)
-                            val speed = (totalBytes - lastBytes) * 1000L / interval
-                            val progress = if (totalSize > 0) totalBytes.toFloat() / totalSize else 1f
-                            onProgress(progress.coerceIn(0f, 1f), speed, totalBytes)
-                            lastSpeedUpdate = now
-                            lastBytes = totalBytes
-                        }
+                val handshake = handshake(targetDevice, taskId, pairingCode, sessionId)
+                val conn = when (handshake) {
+                    is Handshake.Ready -> handshake.conn
+                    Handshake.Cancelled -> return SendOutcome.CANCELLED
+                    Handshake.PairingRequired -> {
+                        AppLogger.warn("TransferEngine", "对端要求配对码，本次发送未提供")
+                        return SendOutcome.PAIRING_REQUIRED
+                    }
+                    Handshake.PairingRejected -> {
+                        AppLogger.warn("TransferEngine", "配对码不符，对端拒绝接收")
+                        return SendOutcome.PAIRING_REJECTED
+                    }
+                    is Handshake.Failed -> {
+                        AppLogger.warn("TransferEngine", "发送文件失败: ${handshake.cause?.message}", handshake.cause)
+                        return SendOutcome.FAILED
                     }
                 }
-                if (isCancelled) break
+                val s = conn.socket
+                socket = s
+                val writer = conn.writer
+                val outputStream = conn.output
+
+                for (entry in batch) {
+                    // 取消检查：协程被取消、或 Socket 已被 cancelSend() 关闭
+                    if (!currentCoroutineContext().isActive || s.isClosed) {
+                        isCancelled = true
+                        break
+                    }
+
+                    // 元信息用 UTF-8 写入，避免中文文件名乱码
+                    writer.write("FILE|${entry.remotePath}|${entry.file.length()}\n")
+                    writer.flush()
+
+                    FileInputStream(entry.file).use { inputStream ->
+                        val bufferedInput = BufferedInputStream(inputStream, AppConstants.TRANSFER_BUFFER_SIZE)
+                        while (true) {
+                            val bytesRead = bufferedInput.read(buffer)
+                            if (bytesRead == -1) break
+                            if (!currentCoroutineContext().isActive || s.isClosed) {
+                                isCancelled = true
+                                break
+                            }
+
+                            outputStream.write(buffer, 0, bytesRead)
+                            totalBytes += bytesRead
+
+                            // 每隔一定时间更新进度和速度（瞬时速度 = 本区间增量 / 区间时长）
+                            val now = System.currentTimeMillis()
+                            if (now - lastSpeedUpdate >= AppConstants.SPEED_UPDATE_INTERVAL_MS) {
+                                val interval = (now - lastSpeedUpdate).coerceAtLeast(1L)
+                                val speed = (totalBytes - lastBytes) * 1000L / interval
+                                val progress = if (totalSize > 0) totalBytes.toFloat() / totalSize else 1f
+                                onProgress(progress.coerceIn(0f, 1f), speed, totalBytes)
+                                lastSpeedUpdate = now
+                                lastBytes = totalBytes
+                            }
+                        }
+                    }
+                    if (isCancelled) break
+                }
+
+                if (isCancelled) {
+                    AppLogger.debug("TransferEngine", "传输已取消: ${files.size} 个文件")
+                    closeQuietly(s, "TransferEngine")
+                    activeSockets.remove(taskId)
+                    return SendOutcome.CANCELLED
+                }
+
+                // 本批收尾：flush 后关连接，让接收端 break 出文件循环；下一批重新握手
+                outputStream.flush()
+                closeQuietly(s, "TransferEngine")
+                activeSockets.remove(taskId)
+                socket = null
+                AppLogger.debug(
+                    "TransferEngine",
+                    "第 ${batchIndex + 1}/${batches.size} 批发送完成: ${batch.size} 个文件",
+                )
             }
 
-            if (isCancelled) {
-                AppLogger.debug("TransferEngine", "传输已取消: ${files.size} 个文件")
-                s.close()
-                return SendOutcome.CANCELLED
-            }
-
-            // 确保所有数据都已发送
-            outputStream.flush()
             onProgress(1f, 0L, totalBytes)
-            s.close()
-
             AppLogger.info("TransferEngine", "发送完成: ${files.size} 个文件 ($totalBytes bytes)")
             SendOutcome.SENT
 
@@ -1187,6 +1285,7 @@ class TransferEngine(
         targetDevice: NetworkDevice,
         taskId: String,
         pairingCode: String?,
+        sessionId: String,
     ): Handshake {
         var socket: Socket? = null
         return try {
@@ -1197,7 +1296,9 @@ class TransferEngine(
             val writer = BufferedWriter(OutputStreamWriter(s.getOutputStream(), Charsets.UTF_8))
             val reader = BufferedInputStream(s.getInputStream(), AppConstants.TRANSFER_BUFFER_SIZE)
             s.soTimeout = AppConstants.TRANSFER_AUTH_TIMEOUT_MS
-            writer.write("$HELLO_PREFIX$localDeviceId|$localDeviceName\n")
+            // 第四段 sessionId 让接收端把同一批多连接的文件落回同一个顶层文件夹；
+            // 旧版接收端按固定下标取前几段，多出来的一段会被忽略，保持兼容。
+            writer.write("$HELLO_PREFIX$localDeviceId|$localDeviceName|$sessionId\n")
             writer.flush()
 
             val reply = try {

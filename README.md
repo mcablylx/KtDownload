@@ -1,6 +1,6 @@
 # KtDownload 使用与开发说明
 
-> 当前版本：**1.0.8**（发版时需与 `gradle.properties` 的 `appVersion` 同步；应用内版本由构建期生成的 `APP_VERSION` 注入，见 `composeApp/build.gradle.kts` 的 `generateVersionFile`）  
+> 当前版本：**1.0.9**（发版时需与 `gradle.properties` 的 `appVersion` 同步；应用内版本由构建期生成的 `APP_VERSION` 注入，见 `composeApp/build.gradle.kts` 的 `generateVersionFile`）  
 > 工程名称：`KtDownload`  
 > 应用名称：KtDownload  
 > 开源协议：**GNU Affero General Public License v3.0（AGPL-3.0）**  
@@ -152,6 +152,7 @@ MDM 使用 **GPL-3.0-or-later**，本项目使用 **AGPL-3.0**。两者理论上
 
 - UDP 广播发现设备：向每块活跃网卡的定向广播地址发送 `DISCOVERY|v1|设备ID|设备名|Web端口`，并补发 `255.255.255.255`；10 秒标记离线、30 秒移除。
 - TCP 点对点发送文件：连接 `ip:9877`，先发元数据行再发原始字节流，512 KB 缓冲区，约每 200ms 回报进度与速度；支持发送整个文件夹。
+- 文件夹分批：超过单连接 64 文件 / 4 GB 上限时自动拆成多条连接，同一文件夹跨批次仍落到同一个目录，进度按总量累计。
 - TCP 接收服务：`9877` 端口常驻，文件名过滤非法字符与 Windows 保留设备名，落盘前用 canonical path 二次校验，拒绝目录穿越与超长文件。
 - HTTP 网页上传：内置 `com.sun.net.httpserver`，默认 `8080` 端口；提供深色主题上传页，支持多文件、拖拽、逐文件进度与实时速度。
 - 上传访问令牌：地址形如 `http://<IP>:<端口>/?token=xxxxxxxx`，缺失或不匹配返回 403，界面可一键复制。

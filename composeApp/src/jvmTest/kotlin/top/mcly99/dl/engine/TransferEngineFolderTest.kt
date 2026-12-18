@@ -91,6 +91,72 @@ class TransferEngineFolderTest {
         }
     }
 
+    @Test
+    fun split_files_by_connection_limit() {
+        val engine = TransferEngine()
+        val dir = Files.createTempDirectory("batch-split").toFile()
+        try {
+            val files = (0 until 185).map { i ->
+                val file = File(dir, "f$i.txt").apply { writeText("x") }
+                OutgoingFile(file, "folder/f$i.txt")
+            }
+            val batches = engine.splitFilesForTransfer(files)
+            assertEquals(listOf(64, 64, 57), batches.map { it.size })
+            assertEquals(185, batches.flatten().size)
+            assertEquals(files.map { it.remotePath }, batches.flatten().map { it.remotePath })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun sends_more_files_than_one_connection_limit_into_single_folder() = runBlocking {
+        val port = ServerSocket(0).use { it.localPort }
+        val source = Files.createTempDirectory("send-many-files").toFile()
+        val receive = Files.createTempDirectory("recv-many-files").toFile()
+        try {
+            (0 until 70).forEach { i ->
+                File(source, "f${i.toString().padStart(3, '0')}.txt").writeText("payload-$i")
+            }
+
+            val receiver = TransferEngine(port).apply {
+                receiveDir = receive
+                start()
+            }
+            val sender = TransferEngine(port)
+            try {
+                awaitUntilSuspend(TestTimeouts.SHORT, describe = { "接收服务未能启动" }) {
+                    receiver.fileServerRunning
+                }
+                assertTrue(receiver.fileServerRunning)
+
+                val files = sender.collectFolderFiles(source)
+                assertEquals(70, files.size)
+                val target = NetworkDevice(id = "test", name = "test", ipAddress = "127.0.0.1", port = 0)
+                assertTrue(sender.sendFiles(files, target, taskId = "many-files") { _, _, _ -> })
+
+                val expected = (0 until 70).map { i ->
+                    File(receive, "${source.name}/f${i.toString().padStart(3, '0')}.txt") to "payload-$i"
+                }
+                awaitUntilSuspend(TestTimeouts.MEDIUM, describe = {
+                    "分批发送的文件未全部落到同一个文件夹: ${expected.count { (f, text) -> f.isFile && f.readText() == text }}/70"
+                }) {
+                    expected.all { (file, text) -> file.isFile && file.readText() == text }
+                }
+                expected.forEach { (file, text) ->
+                    assertTrue(file.isFile, "缺少文件: ${file.path}")
+                    assertEquals(text, file.readText())
+                }
+            } finally {
+                receiver.stop()
+                sender.stop()
+            }
+        } finally {
+            source.deleteRecursively()
+            receive.deleteRecursively()
+        }
+    }
+
     /**
      * P2-NEW-03：多个发送端并发发同名文件，落盘路径必须互不冲突。
      *
