@@ -1,6 +1,6 @@
 package top.mcly99.dl.ui.components
 
-import top.mcly99.dl.utils.AppConstants
+import top.mcly99.dl.engine.SpeedTier
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -34,6 +34,7 @@ fun AddTaskDialog(
     onAdd: (urls: List<String>, name: String?, savePath: String, threads: Int) -> Unit,
     defaultSavePath: String = "/Downloads",
     defaultThreads: Int = 8,
+    speedTier: Int = SpeedTier.STANDARD,
 ) {
     if (!open) return
 
@@ -44,7 +45,9 @@ fun AddTaskDialog(
     // 用户手动改过文件名之后就不再跟随链接自动填充（v6-P2-1）
     var nameTouched by remember { mutableStateOf(false) }
     var savePath by remember { mutableStateOf(defaultSavePath) }
-    var threads by remember { mutableStateOf(defaultThreads.toString()) }
+    var threads by remember {
+        mutableStateOf(SpeedTier.clamp(defaultThreads, speedTier).toString())
+    }
     val urlList = remember(urls) { urls.lines().map { it.trim() }.filter { it.isNotEmpty() } }
     // 与引擎保持一致：HTTP / HTTPS 直链与 m3u8 可下载，BT 在 UI 层就拦截
     val supportedUrls = remember(urlList) { urlList.filter { isSupportedDownloadUrl(it) } }
@@ -85,7 +88,12 @@ fun AddTaskDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    onAdd(supportedUrls, name.takeIf { it.isNotBlank() }, savePath, threads.toIntOrNull() ?: 8)
+                    onAdd(
+                        supportedUrls,
+                        name.takeIf { it.isNotBlank() },
+                        savePath,
+                        SpeedTier.clamp(threads.toIntOrNull() ?: defaultThreads, speedTier),
+                    )
                     urls = ""
                     name = ""
                     nameTouched = false
@@ -219,7 +227,7 @@ fun AddTaskDialog(
                     Column(Modifier.weight(1f)) {
                         Text(s.threadCountField, style = MaterialTheme.typography.bodySmall)
                         Spacer(Modifier.height(4.dp))
-                        ThreadsDropdown(threads) { threads = it }
+                        ThreadsDropdown(threads, SpeedTier.visiblePresets(speedTier)) { threads = it }
                     }
                 }
             }
@@ -228,11 +236,14 @@ fun AddTaskDialog(
 }
 
 @Composable
-private fun ThreadsDropdown(value: String, onSelect: (String) -> Unit) {
+private fun ThreadsDropdown(
+    value: String,
+    presetOptions: List<Int>,
+    onSelect: (String) -> Unit,
+) {
     val s = Strings.current
     var menuOpen by remember { mutableStateOf(false) }
-    // 与引擎上限保持一致：只到 32 时，设置页设成 64 的用户在这里选不回去（D 延伸）
-    val options = (listOf(1, 2, 4, 8, 16, 32) + AppConstants.MAX_THREADS).distinct().map { it.toString() }
+    val options = presetOptions.map { it.toString() }
     Box {
         OutlinedButton(onClick = { menuOpen = true }, modifier = Modifier.fillMaxWidth()) {
             Text(s.threadsLabel(value.toIntOrNull() ?: 0))

@@ -227,7 +227,7 @@ internal fun segmentPlanFile(target: File): File =
  * 而「删任务后仍留着 xxx.part3.offset」正是 v6-P1-2 修过的现象。
  */
 internal fun cleanupLegacyChunkArtifacts(target: File) {
-    for (i in 0 until AppConstants.MAX_THREADS) {
+    for (i in 0 until AppConstants.LEGACY_MAX_CHUNK_FILES) {
         File(target.parentFile, "${target.name}.part$i").delete()
         File(target.parentFile, "${target.name}.part$i.offset").delete()
     }

@@ -48,6 +48,21 @@ interface DownloadOperations {
     /** HLS 合成成功后是否保留 `*.hls` 分片目录 */
     var keepHlsSegments: Boolean
 
+    /** 速度档位（[SpeedTier]）：单文件连接数的天花板 */
+    var speedTier: Int
+
+    /** 机械盘连接软上限（按物理磁盘聚合） */
+    var hddMaxConcurrency: Int
+
+    /** 失败任务是否延迟自动重试（连接类失败 3 分钟后最多 2 轮） */
+    var autoRetryEnabled: Boolean
+
+    /** 设置某家网盘的连接预算（[PanConnBudget] 的 panKind 常量） */
+    fun setPanConnectionBudget(panKind: Int, budget: Int)
+
+    /** 读取某家网盘当前生效的连接预算；未知网盘返回 0 */
+    fun panConnectionBudget(panKind: Int): Int
+
     /** 恢复上次会话的任务（下载中的以暂停态恢复） */
     fun restoreTasks()
 

@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
@@ -57,6 +58,7 @@ import java.nio.file.StandardOpenOption
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
@@ -84,8 +86,20 @@ class DownloadEngine(
      * 测试用小值（64 KiB）才能在几 MB 的样本上验证「多段并行 + 切分 + 续传」的真实行为。
      */
     private val segmentBytes: Long = SegmentTuning.MIN_SEGMENT_BYTES,
+    /** 失败后延迟自动重试的等待时间；测试注入短值避免真等 3 分钟 */
+    private val autoRetryDelayMs: Long = AutoRetryPolicy.DELAY_MS,
 ) : DownloadOperations {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
+    /**
+     * 分段 / HLS 分片 worker 的调度器：JDK 21 虚拟线程。
+     *
+     * `Dispatchers.IO` 默认并行度只有 max(64, CPU 核数)，超载档的 3000 连接会被它悄悄
+     * 压回 64 条并发。虚拟线程让大量阻塞在 socket read 的连接真正同时进行，
+     * 同时保持现有阻塞式 HttpURLConnection 代码模型不变。
+     */
+    private val connectionExecutor = Executors.newVirtualThreadPerTaskExecutor()
+    private val connectionDispatcher = connectionExecutor.asCoroutineDispatcher()
 
     /**
      * 收尾清理协程专用作用域（P1-05）。
@@ -258,6 +272,114 @@ class DownloadEngine(
     @Volatile
     override var keepHlsSegments: Boolean = false
 
+    /** 速度档位上限（[SpeedTier]）：单文件连接数的天花板 */
+    @Volatile
+    override var speedTier: Int = SpeedTier.STANDARD
+        set(value) { field = SpeedTier.normalize(value) }
+
+    /** 机械盘连接软上限（按物理磁盘聚合） */
+    @Volatile
+    override var hddMaxConcurrency: Int = DiskConnBudget.DEFAULT_HDD_CAP
+        set(value) { field = DiskConnBudget.normalizeHddCap(value) }
+
+    /** 失败任务是否延迟自动重试（连接类失败等 [autoRetryDelayMs] 后最多 2 轮） */
+    @Volatile
+    override var autoRetryEnabled: Boolean = true
+        set(value) {
+            field = value
+            if (!value) cancelAllAutoRetries()
+        }
+
+    /** 四家网盘各自的连接预算；未显式设置时取 [PanConnBudget.defaultBudget] */
+    private val panBudgets = ConcurrentHashMap<Int, Int>()
+
+    /** 等待自动重试的任务定时器 */
+    private val autoRetryJobs = ConcurrentHashMap<String, Job>()
+    private val autoRetryLock = Any()
+
+    override fun setPanConnectionBudget(panKind: Int, budget: Int) {
+        val pan = PanConnBudget.normalizePan(panKind)
+        if (pan == PanConnBudget.PAN_NONE) return
+        panBudgets[pan] = PanConnBudget.normalizeBudget(budget, pan)
+    }
+
+    override fun panConnectionBudget(panKind: Int): Int {
+        val pan = PanConnBudget.normalizePan(panKind)
+        if (pan == PanConnBudget.PAN_NONE) return 0
+        return panBudgets[pan] ?: PanConnBudget.defaultBudget(pan)
+    }
+
+    private fun cancelAutoRetry(taskId: String) {
+        synchronized(autoRetryLock) { autoRetryJobs.remove(taskId)?.cancel() }
+    }
+
+    private fun cancelAllAutoRetries() {
+        synchronized(autoRetryLock) {
+            autoRetryJobs.values.forEach { it.cancel() }
+            autoRetryJobs.clear()
+        }
+    }
+
+    private fun isActivelyDownloading(status: DownloadStatus): Boolean =
+        status == DownloadStatus.DOWNLOADING || status == DownloadStatus.MERGING
+
+    /** 同网盘正在跑的任务数（不含 [excludeId]） */
+    private fun runningTasksOnPan(panKind: Int, excludeId: String?): Int =
+        synchronized(stateLock) {
+            taskMap.values.count {
+                it.id != excludeId &&
+                    isActivelyDownloading(it.status) &&
+                    PanConnBudget.panKindOfUrl(it.referer, it.url) == panKind
+            }
+        }
+
+    /** 同一块物理盘上正在跑的任务数（不含 [excludeId]） */
+    private fun runningTasksOnDisk(path: Path, excludeId: String?): Int {
+        val key = DiskMedia.diskKey(path)
+        return synchronized(stateLock) {
+            taskMap.values.count {
+                it.id != excludeId &&
+                    isActivelyDownloading(it.status) &&
+                    DiskMedia.diskKey(it.savePath) == key
+            }
+        }
+    }
+
+    /**
+     * 任务实际可用的单文件连接数。
+     *
+     * 依次夹取：用户线程数 → 速度档位天花板 → 同网盘任务均分预算 → 同物理盘任务聚合软上限。
+     * 只往下夹、不抬高用户设置的小值；预算/档位变化后新起的任务立即按新值执行。
+     */
+    internal fun effectiveThreadsFor(task: DownloadTask): Int {
+        val raw = task.threads.coerceIn(1, AppConstants.MAX_THREADS)
+        var want = SpeedTier.clamp(raw, speedTier).coerceAtLeast(1)
+
+        val pan = PanConnBudget.panKindOfUrl(task.referer, task.url)
+        if (pan != PanConnBudget.PAN_NONE) {
+            val budget = panConnectionBudget(pan)
+            val running = runningTasksOnPan(pan, task.id) + 1
+            want = PanConnBudget.clampForTask(want, budget, running)
+        }
+
+        val kind = DiskMedia.kindForPath(task.savePath)
+        if (DiskMedia.claimFirstLog(task.savePath)) {
+            AppLogger.info(
+                "DownloadEngine",
+                "目标磁盘介质: ${DiskMedia.describe(kind)} (${DiskMedia.diskKey(task.savePath)})",
+            )
+        }
+        if (kind != DiskMediaKind.SSD) {
+            val diskCap = DiskConnBudget.diskCapFor(
+                isHdd = true,
+                hddCap = DiskConnBudget.normalizeHddCap(hddMaxConcurrency),
+            )
+            val onDisk = runningTasksOnDisk(task.savePath, task.id) + 1
+            want = DiskConnBudget.apply(want, DiskConnBudget.softCap(diskCap, onDisk))
+        }
+        return want.coerceAtLeast(1)
+    }
+
     /** 探测逻辑抛异常时按直连处理，不能让一个分片因为代理配置问题整条任务失败 */
     private fun currentProxy(): java.net.Proxy? = runCatching { proxyProvider() }.getOrNull()
 
@@ -382,7 +504,10 @@ class DownloadEngine(
                 fileName = finalPath.fileName.toString(),
                 savePath = finalPath,
                 status = DownloadStatus.QUEUED,
-                threads = threads.coerceIn(1, AppConstants.MAX_THREADS),
+                threads = SpeedTier.clamp(
+                    threads.coerceIn(1, AppConstants.MAX_THREADS),
+                    speedTier,
+                ),
                 type = type,
                 totalSize = totalSize.coerceAtLeast(0L),
                 referer = referer?.takeIf { it.isNotBlank() },
@@ -443,6 +568,8 @@ class DownloadEngine(
     override fun startDownload(taskId: String) {
         val task = synchronized(stateLock) { taskMap[taskId] } ?: return
         if (task.status == DownloadStatus.DOWNLOADING || task.status == DownloadStatus.MERGING) return
+        // 用户手动继续/重试：取消尚未到点的自动重试，并清零已自动重试轮数
+        cancelAutoRetry(taskId)
         // 重启后 Cookie 不在了（v8-P0-1）：直接给出明确原因，不发一个注定 403 的请求。
         // 恢复出来的任务本来就是 FAILED，这里再拦一次是因为 UI 的「继续」按钮不看状态。
         if (task.requiresCookie && task.cookie.isNullOrBlank()) {
@@ -451,7 +578,7 @@ class DownloadEngine(
             return
         }
         // 统一置为排队，交给调度器；避免并发上限判断的竞态
-        updateTask(taskId, event = DownloadEvent.ENQUEUE, errorMessage = null)
+        updateTask(taskId, event = DownloadEvent.ENQUEUE, errorMessage = null, autoRetryRounds = 0)
         scope.launch { dispatch() }
     }
 
@@ -488,6 +615,7 @@ class DownloadEngine(
 
     /** 暂停的公共部分：[pauseDownload] 与 [pauseAllDownloads] 共用，不含调度。 */
     private fun pauseInternal(taskId: String) {
+        cancelAutoRetry(taskId)
         interrupt(taskId)?.let { trackStopping(taskId, it) }
         activeJobs.remove(taskId)
         updateTask(taskId, event = DownloadEvent.PAUSE, speed = 0L)
@@ -510,6 +638,7 @@ class DownloadEngine(
      * 已完成的任务不删除文件；暂停仍走 [pauseDownload]，保留断点。
      */
     override fun cancelDownload(taskId: String) {
+        cancelAutoRetry(taskId)
         val job = interrupt(taskId)
         job?.let { trackStopping(taskId, it) }
         activeJobs.remove(taskId)
@@ -552,6 +681,7 @@ class DownloadEngine(
      * 它们不是用户的成品，一律清理。
      */
     override fun removeTask(taskId: String, deleteFile: Boolean) {
+        cancelAutoRetry(taskId)
         val job = interrupt(taskId)
         job?.let { trackStopping(taskId, it) }
         activeJobs.remove(taskId)
@@ -674,8 +804,10 @@ class DownloadEngine(
         val selfJob = currentCoroutineContext()[Job]
         try {
             task.savePath.parent?.toFile()?.mkdirs()
+            // 档位天花板 / 网盘预算 / 机械盘同盘聚合在此一次性结算
+            val connectionLimit = effectiveThreadsFor(task)
             if (task.type == TaskType.M3u8) {
-                downloadHls(taskId, task)
+                downloadHls(taskId, task, connectionLimit)
                 return
             }
             val probe = probeRemote(task)
@@ -742,9 +874,9 @@ class DownloadEngine(
                 return
             }
 
-            val threadCount = minOf(task.threads, initialSegmentCount(totalSize, task.threads, segmentBytes))
+            val threadCount = minOf(connectionLimit, initialSegmentCount(totalSize, connectionLimit, segmentBytes))
             AppLogger.debug("DownloadEngine", "多线程下载 x$threadCount: ${task.fileName} ($totalSize bytes)")
-            downloadMultiThread(taskId, current, totalSize)
+            downloadMultiThread(taskId, current, totalSize, connectionLimit)
             complete(taskId, totalSize)
         } catch (e: CancellationException) {
             // 正常取消/暂停：状态已由 pause/cancel 设置，这里只清理
@@ -790,14 +922,15 @@ class DownloadEngine(
      * 没有可用 ffmpeg 且快路径不适用时，按计划降级为「完成（附警告）」，分片保留在
      * `{name}.hls` 目录，用户可手动转换；ffmpeg 存在但失败/超时则按失败处理，分片同样保留。
      */
-    private suspend fun downloadHls(taskId: String, task: DownloadTask) {
+    private suspend fun downloadHls(taskId: String, task: DownloadTask, concurrency: Int) {
         val output = task.savePath.toFile()
         val segmentDir = hlsSegmentDir(output)
         // 一个采样器管整条任务：8 并发分片各算各的会得到 8 个互不相干的瞬时值
         val hlsSpeed = ByteRateSampler()
         var lastByteEmit = 0L
         val downloader = HlsDownloader(
-            concurrency = task.threads,
+            concurrency = concurrency.coerceAtLeast(1),
+            workerDispatcher = connectionDispatcher,
             rateLimiter = rateLimiter,
             proxy = currentProxy(),
             // 页面地址优先（跨域 CDN 认的是播放页）；没有页面地址时退回老行为：用播放列表自己的地址
@@ -1571,7 +1704,8 @@ class DownloadEngine(
         taskId: String,
         task: DownloadTask,
         totalSize: Long,
-    ) = withContext(Dispatchers.IO) {
+        threads: Int,
+    ) = withContext(connectionDispatcher) {
         val target = task.savePath.toFile()
         val partial = partialDownloadFile(target)
         val store = SegmentPlanStore(segmentPlanFile(target))
@@ -1584,7 +1718,7 @@ class DownloadEngine(
             // 偏移写之前必须先按最终长度预留并尽量标稀疏：NTFS 上「扩展后往远处写」
             // 会同步零填充中间的空洞（2 GiB 偏移写 1 MiB 实测 4.3 s）。
             SparseFileSupport.prepare(partial, totalSize)
-            val table = openSegmentTable(task, totalSize, fingerprint, store)
+            val table = openSegmentTable(task, totalSize, fingerprint, store, threads)
             if (table.resumed) {
                 AppLogger.info(
                     "DownloadEngine",
@@ -1601,7 +1735,7 @@ class DownloadEngine(
             try {
                 if (!table.isComplete()) {
                     downloadSegments(
-                        taskId, sources, channel, table, store, totalSize, ifRange, task.threads,
+                        taskId, sources, channel, table, store, totalSize, ifRange, threads,
                     )
                 }
                 // 段表空了但字节数不够，说明有段被无声跳过：宁可失败，也不交付半份文件
@@ -1675,12 +1809,13 @@ class DownloadEngine(
         totalSize: Long,
         fingerprint: ContentFingerprint,
         store: SegmentPlanStore,
+        threads: Int,
     ): SegmentTable {
         val restored = store.load(totalSize, fingerprint)
         if (restored != null) {
             return SegmentTable(totalSize, fingerprint, restored, resumed = true)
         }
-        val count = initialSegmentCount(totalSize, task.threads, segmentBytes)
+        val count = initialSegmentCount(totalSize, threads, segmentBytes)
         return SegmentTable(totalSize, fingerprint, buildSegments(totalSize, count), resumed = false)
     }
 
@@ -2183,11 +2318,17 @@ class DownloadEngine(
         fingerprint: ContentFingerprint? = null,
         /** 只改错误文案（例如「需要重新抓取」）时也要立刻推给 UI */
         force: Boolean = false,
+        /** 覆盖已自动重试轮数（手动重试时传 0 清零） */
+        autoRetryRounds: Int? = null,
     ) {
         var forcePublish = force || event != null || totalSize != null || fingerprint != null
+        var failedNow = false
+        var failedMessage: String? = null
+        var failedRounds = 0
         synchronized(stateLock) {
             val task = taskMap[taskId] ?: return
             if (segmentTotal != null && segmentTotal != task.segmentTotal) forcePublish = true
+            if (autoRetryRounds != null && autoRetryRounds != task.autoRetryRounds) forcePublish = true
             val newStatus = event?.let { DownloadTaskStateMachine.nextStatus(task.status, it) } ?: task.status
             val updated = task.copy(
                 totalSize = totalSize ?: task.totalSize,
@@ -2212,12 +2353,56 @@ class DownloadEngine(
                     event != null -> null
                     else -> task.completeTime
                 },
+                autoRetryRounds = autoRetryRounds ?: task.autoRetryRounds,
             )
             taskMap[taskId] = updated
+            if (event == DownloadEvent.FAIL && newStatus == DownloadStatus.FAILED) {
+                failedNow = true
+                failedMessage = updated.errorMessage
+                failedRounds = updated.autoRetryRounds
+            }
             publishLocked(force = forcePublish)
         }
         // 进度类更新（只有大小/速度变化）不触发写盘，只在状态或文件信息变化时持久化
         if (forcePublish) requestPersist()
+        if (failedNow) scheduleAutoRetry(taskId, failedMessage, failedRounds)
+    }
+
+    /**
+     * 任务进入 FAILED 后按 [AutoRetryPolicy] 安排延迟自动重试。
+     *
+     * 只有连接/超时类等可重试错误、轮数未达上限且开关开启时才排定时器；
+     * 用户手动继续/暂停/取消/删除会取消对应定时器，手动重试还会清零轮数。
+     */
+    private fun scheduleAutoRetry(taskId: String, errorMessage: String?, rounds: Int) {
+        if (!autoRetryEnabled) return
+        if (rounds < 0 || rounds >= AutoRetryPolicy.MAX_ROUNDS) return
+        if (!AutoRetryPolicy.isRetryableErrorMessage(errorMessage)) return
+        synchronized(autoRetryLock) {
+            autoRetryJobs.remove(taskId)?.cancel()
+            val job = scope.launch {
+                delay(autoRetryDelayMs)
+                currentCoroutineContext()[Job]?.let { self -> autoRetryJobs.remove(taskId, self) }
+                val current = synchronized(stateLock) { taskMap[taskId] } ?: return@launch
+                if (current.status != DownloadStatus.FAILED) return@launch
+                if (!autoRetryEnabled) return@launch
+                if (current.autoRetryRounds != rounds) return@launch
+                if (current.autoRetryRounds >= AutoRetryPolicy.MAX_ROUNDS) return@launch
+                AppLogger.info(
+                    "DownloadEngine",
+                    "自动重试任务（第 ${current.autoRetryRounds + 1} 轮）: ${current.fileName}",
+                )
+                updateTask(
+                    taskId,
+                    event = DownloadEvent.ENQUEUE,
+                    errorMessage = null,
+                    autoRetryRounds = current.autoRetryRounds + 1,
+                    force = true,
+                )
+                dispatch()
+            }
+            autoRetryJobs[taskId] = job
+        }
     }
 
     /** 必须在 [stateLock] 内调用；非强制发布时隔 200ms 合并一次 */
@@ -2264,6 +2449,7 @@ class DownloadEngine(
      * 残留、`deleteFile=true` 的承诺落空。清理协程现已迁到独立的 [cleanupScope]。
      */
     override fun shutdown() {
+        cancelAllAutoRetries()
         activeJobs.values.forEach { it.cancel() }
         activeJobs.clear()
         stoppingJobs.clear()
@@ -2297,6 +2483,7 @@ class DownloadEngine(
         if (taskPersistenceEnabled) TaskStore.save(taskMap.values.toList())
         scope.cancel()
         cleanupScope.cancel()
+        runCatching { connectionDispatcher.close() }
         AppLogger.info("DownloadEngine", "下载引擎已关闭")
     }
 }

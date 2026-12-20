@@ -3,7 +3,10 @@ package top.mcly99.dl.testutil
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import top.mcly99.dl.engine.DiskConnBudget
 import top.mcly99.dl.engine.DownloadOperations
+import top.mcly99.dl.engine.PanConnBudget
+import top.mcly99.dl.engine.SpeedTier
 import top.mcly99.dl.model.DownloadSource
 import top.mcly99.dl.model.DownloadStatus
 import top.mcly99.dl.model.DownloadTask
@@ -29,8 +32,24 @@ class FakeDownloadOperations : DownloadOperations {
     override var speedLimit: Long = 0L
     override var proxyProvider: () -> Proxy? = { null }
     override var keepHlsSegments: Boolean = false
+    override var speedTier: Int = SpeedTier.STANDARD
+    override var hddMaxConcurrency: Int = DiskConnBudget.DEFAULT_HDD_CAP
+    override var autoRetryEnabled: Boolean = true
+    private val panBudgets = IntArray(PanConnBudget.PAN_COUNT) { PanConnBudget.defaultBudget(it) }
 
     override val proxyEnabled: Boolean get() = proxyProvider() != null
+
+    override fun setPanConnectionBudget(panKind: Int, budget: Int) {
+        val pan = PanConnBudget.normalizePan(panKind)
+        if (pan == PanConnBudget.PAN_NONE) return
+        panBudgets[pan] = PanConnBudget.normalizeBudget(budget, pan)
+    }
+
+    override fun panConnectionBudget(panKind: Int): Int {
+        val pan = PanConnBudget.normalizePan(panKind)
+        if (pan == PanConnBudget.PAN_NONE) return 0
+        return panBudgets[pan]
+    }
 
     /** addTask 的入参快照 */
     data class AddedTask(

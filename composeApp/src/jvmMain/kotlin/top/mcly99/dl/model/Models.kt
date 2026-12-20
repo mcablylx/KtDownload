@@ -1,5 +1,9 @@
 package top.mcly99.dl.model
 
+import top.mcly99.dl.engine.DiskConnBudget
+import top.mcly99.dl.engine.PanConnBudget
+import top.mcly99.dl.engine.SpeedTier
+
 /**
  * UI 模型集合（P2-2）。
  *
@@ -191,6 +195,23 @@ data class AppSettings(
      * 自动降级，不会阻断结果。
      */
     val deepCatchEnabled: Boolean = true,
+    /**
+     * 下载内核速度档位：标准 0（单文件最高 512 连接）/ 输出 1（1024）/ 超载 2（3000）。
+     * 移植自 GeZi 的三档天花板，只夹取当前线程数，不把默认线程数直接抬高。
+     */
+    val speedTier: Int = SpeedTier.STANDARD,
+    /**
+     * 机械盘（或介质探测失败按机械盘保守处理）上的连接软上限。
+     * 同一块物理盘上跑多个任务时按盘聚合计算单任务份额，避免多任务同时随机写拖垮磁头。
+     */
+    val hddMaxConcurrency: Int = DiskConnBudget.DEFAULT_HDD_CAP,
+    /** 失败任务延迟自动重试（连接类失败 3 分钟后最多 2 轮） */
+    val autoRetryFailedTasks: Boolean = true,
+    /** 按网盘划分的连接预算：四家服务端配额各自独立，默认取正常态实测安全值 */
+    val quarkConnectionBudget: Int = PanConnBudget.DEFAULT_QUARK,
+    val ucConnectionBudget: Int = PanConnBudget.DEFAULT_UC,
+    val aliyunConnectionBudget: Int = PanConnBudget.DEFAULT_ALIYUN,
+    val xunleiConnectionBudget: Int = PanConnBudget.DEFAULT_XUNLEI,
     /**
      * 自动检查更新：默认开。启动时后台静默检查 GitHub 上的最新 Release，
      * 有新版本时在侧边栏版本处显示角标；检查失败完全静默，不影响使用。

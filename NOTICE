@@ -11,7 +11,8 @@ Portions of this project are adapted from YunX-Desktop:
   Source provenance and modification log: third-party/yunx-desktop/SOURCE.txt
   Upstream license text: third-party/yunx-desktop/LICENSE.txt
 
-Portions of this project adapt the no-save download protocol from GeZi-downloader:
+Portions of this project adapt the no-save download protocol and download
+kernel / disk policies from GeZi-downloader:
   https://github.com/huaotem-bot/GeZi-downloader
   Snapshot: main @ 3fbdc862 (2026-12-06)
   License: GNU Affero General Public License v3.0

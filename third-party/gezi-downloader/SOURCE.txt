@@ -31,6 +31,32 @@ The Kotlin implementation is an adaptation, not a line-by-line port:
 Quark and UC no-save downloads were already provided by the separately
 attributed YunX-Desktop resolver; GeZi was only used to confirm the API flow.
 
+Download kernel and disk policy
+-------------------------------
+
+KtDownload also adapts the download-kernel / disk-policy ideas from
+GeZi-downloader's C# `Support` and `Storage` layers:
+
+  src/GeZi.Core/Support/SpeedTier.cs
+  src/GeZi.Core/Support/PanConnBudget.cs
+  src/GeZi.Core/Support/DiskConnBudget.cs
+  src/GeZi.Core/Support/AutoRetryPolicy.cs
+  src/GeZi.DownloadEngine/Storage/DiskMedia.cs
+
+The Kotlin implementation is a JVM/Compose-Desktop adaptation rather than a
+verbatim port (GeZi probes disks through Windows IOCTL, KtDownload uses
+cross-platform OS commands and conservative fallbacks; default HDD cap in
+KtDownload is 32 while GeZi ships 128):
+
+  composeApp/src/jvmMain/kotlin/top/mcly99/dl/engine/SpeedTier.kt
+  composeApp/src/jvmMain/kotlin/top/mcly99/dl/engine/PanConnBudget.kt
+  composeApp/src/jvmMain/kotlin/top/mcly99/dl/engine/DiskMedia.kt  (DiskMedia + DiskConnBudget)
+  composeApp/src/jvmMain/kotlin/top/mcly99/dl/engine/AutoRetryPolicy.kt
+
+Wiring lives in DownloadEngine.kt (tier clamp, per-drive budget share,
+per-physical-disk soft cap, delayed retry), SettingsRepository.kt,
+DownloadViewModel.kt / AppViewModel.kt and the settings UI.
+
 License effect
 --------------
 

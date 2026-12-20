@@ -1,5 +1,8 @@
 ﻿package top.mcly99.dl.data
 
+import top.mcly99.dl.engine.DiskConnBudget
+import top.mcly99.dl.engine.PanConnBudget
+import top.mcly99.dl.engine.SpeedTier
 import top.mcly99.dl.model.AppSettings
 import top.mcly99.dl.model.ProxyMode
 import top.mcly99.dl.utils.AppConstants
@@ -65,6 +68,14 @@ object SettingsRepository {
     private const val KEY_DEEP_CATCH = "deepCatchEnabledV2"
     /** 自动检查更新：默认开，旧配置没有此键时按开启处理 */
     private const val KEY_AUTO_CHECK_UPDATE = "autoCheckUpdate"
+    /** 下载内核与磁盘策略（对齐 GeZi：档位天花板 / 机械盘聚合 / 失败延迟重试 / 网盘预算） */
+    private const val KEY_SPEED_TIER = "speedTier"
+    private const val KEY_HDD_MAX_CONCURRENCY = "hddMaxConcurrency"
+    private const val KEY_AUTO_RETRY_FAILED_TASKS = "autoRetryFailedTasks"
+    private const val KEY_QUARK_CONNECTION_BUDGET = "quarkConnectionBudget"
+    private const val KEY_UC_CONNECTION_BUDGET = "ucConnectionBudget"
+    private const val KEY_ALIYUN_CONNECTION_BUDGET = "aliyunConnectionBudget"
+    private const val KEY_XUNLEI_CONNECTION_BUDGET = "xunleiConnectionBudget"
 
     /**
      * 读取设置；文件不存在或损坏时返回默认值。
@@ -143,6 +154,27 @@ object SettingsRepository {
         probeMediaSize = props.boolOr(KEY_PROBE_MEDIA_SIZE, defaults.probeMediaSize),
         deepCatchEnabled = props.boolOr(KEY_DEEP_CATCH, defaults.deepCatchEnabled),
         autoCheckUpdate = props.boolOr(KEY_AUTO_CHECK_UPDATE, defaults.autoCheckUpdate),
+        speedTier = SpeedTier.normalize(props.intOr(KEY_SPEED_TIER, defaults.speedTier)),
+        hddMaxConcurrency = DiskConnBudget.normalizeHddCap(
+            props.intOr(KEY_HDD_MAX_CONCURRENCY, defaults.hddMaxConcurrency),
+        ),
+        autoRetryFailedTasks = props.boolOr(KEY_AUTO_RETRY_FAILED_TASKS, defaults.autoRetryFailedTasks),
+        quarkConnectionBudget = PanConnBudget.normalizeBudget(
+            props.intOr(KEY_QUARK_CONNECTION_BUDGET, defaults.quarkConnectionBudget),
+            PanConnBudget.QUARK,
+        ),
+        ucConnectionBudget = PanConnBudget.normalizeBudget(
+            props.intOr(KEY_UC_CONNECTION_BUDGET, defaults.ucConnectionBudget),
+            PanConnBudget.UC,
+        ),
+        aliyunConnectionBudget = PanConnBudget.normalizeBudget(
+            props.intOr(KEY_ALIYUN_CONNECTION_BUDGET, defaults.aliyunConnectionBudget),
+            PanConnBudget.ALIYUN,
+        ),
+        xunleiConnectionBudget = PanConnBudget.normalizeBudget(
+            props.intOr(KEY_XUNLEI_CONNECTION_BUDGET, defaults.xunleiConnectionBudget),
+            PanConnBudget.XUNLEI,
+        ),
     )
     }
 
@@ -174,6 +206,28 @@ object SettingsRepository {
         setProperty(KEY_PROBE_MEDIA_SIZE, settings.probeMediaSize.toString())
         setProperty(KEY_DEEP_CATCH, settings.deepCatchEnabled.toString())
         setProperty(KEY_AUTO_CHECK_UPDATE, settings.autoCheckUpdate.toString())
+        setProperty(KEY_SPEED_TIER, SpeedTier.normalize(settings.speedTier).toString())
+        setProperty(
+            KEY_HDD_MAX_CONCURRENCY,
+            DiskConnBudget.normalizeHddCap(settings.hddMaxConcurrency).toString(),
+        )
+        setProperty(KEY_AUTO_RETRY_FAILED_TASKS, settings.autoRetryFailedTasks.toString())
+        setProperty(
+            KEY_QUARK_CONNECTION_BUDGET,
+            PanConnBudget.normalizeBudget(settings.quarkConnectionBudget, PanConnBudget.QUARK).toString(),
+        )
+        setProperty(
+            KEY_UC_CONNECTION_BUDGET,
+            PanConnBudget.normalizeBudget(settings.ucConnectionBudget, PanConnBudget.UC).toString(),
+        )
+        setProperty(
+            KEY_ALIYUN_CONNECTION_BUDGET,
+            PanConnBudget.normalizeBudget(settings.aliyunConnectionBudget, PanConnBudget.ALIYUN).toString(),
+        )
+        setProperty(
+            KEY_XUNLEI_CONNECTION_BUDGET,
+            PanConnBudget.normalizeBudget(settings.xunleiConnectionBudget, PanConnBudget.XUNLEI).toString(),
+        )
     }
 
     private fun Properties.prop(key: String): String? = getProperty(key)

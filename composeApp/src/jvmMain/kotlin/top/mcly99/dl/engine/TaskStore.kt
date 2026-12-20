@@ -114,6 +114,9 @@ object TaskStore {
             // 它只是响应的校验头，不是凭证，落盘没有安全问题。
             task.etag?.takeIf { it.isNotBlank() }?.let { props.setProperty("${p}etag", it) }
             task.lastModified?.takeIf { it.isNotBlank() }?.let { props.setProperty("${p}lastModified", it) }
+            if (task.autoRetryRounds > 0) {
+                props.setProperty("${p}autoRetryRounds", task.autoRetryRounds.toString())
+            }
             // 会话 Cookie **不落盘**（v8-P0-1）：
             // 它是会话凭证，明文写进 ~/.mclydownload/tasks.properties 等于把浏览器 Cookie
             // 复制一份到磁盘（POSIX 上默认 0644，同机其他用户可读）。而带签名的地址
@@ -241,6 +244,8 @@ object TaskStore {
             requiresCookie = requiresCookie,
             etag = props.getProperty("${p}etag")?.takeIf { it.isNotBlank() },
             lastModified = props.getProperty("${p}lastModified")?.takeIf { it.isNotBlank() },
+            autoRetryRounds = (props.getProperty("${p}autoRetryRounds")?.toIntOrNull() ?: 0)
+                .coerceAtLeast(0),
         )
     }
 

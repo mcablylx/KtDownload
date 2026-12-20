@@ -7,6 +7,8 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import top.mcly99.dl.engine.PanConnBudget
+import top.mcly99.dl.engine.SpeedTier
 import top.mcly99.dl.model.AppSettings
 import top.mcly99.dl.model.DownloadSource
 import top.mcly99.dl.model.DownloadStatus
@@ -18,6 +20,7 @@ import java.nio.file.Path
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -264,6 +267,75 @@ class DownloadViewModelTest {
         vm.shutdown()
 
         assertEquals(1, engine.shutdownCalls)
+    }
+
+    // ------------------------------------------------------------ 下载内核策略
+
+    @Test
+    fun kernel_policy_settings_are_pushed_into_engine_on_start() = runTest {
+        val engine = FakeDownloadOperations()
+        viewModel(
+            engine,
+            settings = AppSettings(
+                downloadPath = "",
+                speedTier = SpeedTier.OVERLOAD,
+                defaultThreads = 1024,
+                hddMaxConcurrency = 64,
+                autoRetryFailedTasks = false,
+                quarkConnectionBudget = 1024,
+                ucConnectionBudget = 128,
+                aliyunConnectionBudget = 32,
+                xunleiConnectionBudget = 8,
+            ),
+        )
+
+        assertEquals(SpeedTier.OVERLOAD, engine.speedTier)
+        assertEquals(1024, engine.downloadThreadsPerFile)
+        assertEquals(64, engine.hddMaxConcurrency)
+        assertFalse(engine.autoRetryEnabled)
+        assertEquals(1024, engine.panConnectionBudget(PanConnBudget.QUARK))
+        assertEquals(128, engine.panConnectionBudget(PanConnBudget.UC))
+        assertEquals(32, engine.panConnectionBudget(PanConnBudget.ALIYUN))
+        assertEquals(8, engine.panConnectionBudget(PanConnBudget.XUNLEI))
+    }
+
+    @Test
+    fun speed_tier_filters_thread_options_and_clamps_default_threads() = runTest {
+        val engine = FakeDownloadOperations()
+        val vm = viewModel(engine, settings = AppSettings(downloadPath = "", defaultThreads = 1024))
+
+        // 默认标准档：1024 超出天花板，启动时按 512 生效；可选项不含 1024
+        assertEquals(SpeedTier.STANDARD, engine.speedTier)
+        assertEquals(512, engine.downloadThreadsPerFile)
+        assertTrue(512 in vm.availableThreadOptions)
+        assertFalse(1024 in vm.availableThreadOptions)
+
+        vm.changeSpeedTier(SpeedTier.OVERLOAD)
+        assertEquals(SpeedTier.OVERLOAD, engine.speedTier)
+        assertTrue(3000 in vm.availableThreadOptions)
+        vm.changeDownloadThreads(3000)
+        assertEquals(3000, engine.downloadThreadsPerFile)
+
+        // 降回标准档：默认线程数被夹回 512，可选项只剩 ≤512
+        vm.changeSpeedTier(SpeedTier.STANDARD)
+        assertEquals(512, engine.downloadThreadsPerFile)
+        assertFalse(2048 in vm.availableThreadOptions)
+    }
+
+    @Test
+    fun kernel_budget_and_retry_changes_reach_engine() = runTest {
+        val engine = FakeDownloadOperations()
+        val vm = viewModel(engine)
+
+        vm.changeHddMaxConcurrency(64)
+        assertEquals(64, engine.hddMaxConcurrency)
+        vm.changeAutoRetry(false)
+        assertFalse(engine.autoRetryEnabled)
+        vm.changePanConnectionBudget(PanConnBudget.QUARK, 128)
+        assertEquals(128, engine.panConnectionBudget(PanConnBudget.QUARK))
+        // 档位/机械盘/网盘预算变化后应请求补位排队任务
+        vm.changeSpeedTier(SpeedTier.BOOST)
+        assertEquals(3, engine.dispatchRequests)
     }
 
     // ------------------------------------------------------------ 辅助

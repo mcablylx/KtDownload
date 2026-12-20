@@ -1,6 +1,7 @@
 package top.mcly99.dl.engine.hls
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -94,6 +95,8 @@ class HlsDownloader(
     private val browserUserAgent: Boolean = false,
     private val userAgent: String? = null,
     private val origin: String? = null,
+    /** 分片下载协程的调度器；默认 Dispatchers.IO，生产可注入虚拟线程以支撑高并发档位 */
+    private val workerDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
 
     /** 实际用于 `Referer` 的地址：播放列表重定向后更新为最终地址 */
@@ -156,7 +159,7 @@ class HlsDownloader(
         onConnection: (key: String, connection: HttpURLConnection?) -> Unit = { _, _ -> },
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
         onBytes: (Long) -> Unit = {},
-    ): HlsDownloadResult = withContext(Dispatchers.IO) {
+    ): HlsDownloadResult = withContext(workerDispatcher) {
         val tracker = ConnectionTracker(onConnection)
         // P1-07：先钉死可信主机，再发第一条请求。原始 URL 本身在集合内；
         // 后续主动跟随的每一跳由 trustFollowedHost 追加（loadMedia / 音轨加载内部）。

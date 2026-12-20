@@ -78,7 +78,10 @@ object AppConstants {
 
     const val IO_POLL_MS = 300L
     const val PROGRESS_PUBLISH_INTERVAL_MS = 200L
-    const val MAX_THREADS = 64
+    /** 单文件连接数物理上限；界面按速度档位（512/1024/3000）再夹一道 */
+    const val MAX_THREADS = 3000
+    /** 旧版单文件分片模型（≤1.0.4）最多只会产生 64 个 `.partN`，清理时不必循环到 3000 */
+    const val LEGACY_MAX_CHUNK_FILES = 64
     const val TASK_PERSIST_DEBOUNCE_MS = 2_000L
     /** 网盘解析的重试退避：分享链接偶发 5xx/风控时按此间隔重试 */
     const val RESOLVE_RETRY_BACKOFF_MS = 500L

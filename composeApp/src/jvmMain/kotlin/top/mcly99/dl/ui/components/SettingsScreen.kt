@@ -94,6 +94,8 @@ import androidx.compose.ui.unit.dp
 import top.mcly99.dl.APP_VERSION
 import top.mcly99.dl.data.defaultSettings
 import top.mcly99.dl.data.network.PlatformProxyDetector
+import top.mcly99.dl.engine.PanConnBudget
+import top.mcly99.dl.engine.SpeedTier
 import top.mcly99.dl.engine.clouddrive.CloudDriveAccountStore
 import top.mcly99.dl.engine.web.browser.BrowserLocator
 import top.mcly99.dl.model.AppSettings
@@ -102,6 +104,7 @@ import top.mcly99.dl.theme.FlowDownColors
 import top.mcly99.dl.theme.FlowDownTheme
 import top.mcly99.dl.theme.Strings
 import top.mcly99.dl.theme.dataToolsStrings
+import top.mcly99.dl.theme.downloadKernelStrings
 import top.mcly99.dl.theme.lanTokenStrings
 import top.mcly99.dl.theme.multiAccountStrings
 import top.mcly99.dl.theme.networkStrings
@@ -139,6 +142,7 @@ fun SettingsScreen(
     val dt = dataToolsStrings(settings.language)
     val u = updateStrings(settings.language)
     val lt = lanTokenStrings(settings.language)
+    val k = downloadKernelStrings(settings.language)
     var showLicenses by remember { mutableStateOf(false) }
 
     // ffmpeg 探测会启动子进程，放到 IO 线程，避免打开设置页时卡顿
@@ -234,15 +238,124 @@ fun SettingsScreen(
                     Column(Modifier.weight(1f)) {
                         Text(s.defaultThreads, style = MaterialTheme.typography.bodySmall, color = FlowDownColors.Foreground)
                         Spacer(Modifier.height(8.dp))
+                        // 线程档位只展示当前速度档位允许选到的值
+                        val visibleThreads = SpeedTier.visiblePresets(settings.speedTier)
+                        val shownThreads = SpeedTier.clamp(settings.defaultThreads, settings.speedTier)
+                            .takeIf { it in visibleThreads } ?: settings.defaultThreads
                         SettingsDropdown(
-                            value = settings.defaultThreads,
-                            options = listOf(1, 2, 4, 8, 16, 32, 64),
+                            value = shownThreads,
+                            options = visibleThreads,
                             label = { s.defaultThreadsLabel(it) },
                             onSelect = { onUpdate(settings.copy(defaultThreads = it)) },
                         )
                         Text(s.defaultThreadsHint, style = MaterialTheme.typography.labelSmall, color = FlowDownColors.MutedForeground)
                     }
                 }
+            }
+
+            SettingsCard(
+                title = k.sectionTitle,
+                description = k.sectionDesc,
+                leading = { Icon(Icons.Default.Speed, contentDescription = null, tint = FlowDownColors.Primary, modifier = Modifier.size(20.dp)) },
+            ) {
+                Text(k.speedTierTitle, style = MaterialTheme.typography.bodySmall, color = FlowDownColors.Foreground)
+                Spacer(Modifier.height(8.dp))
+                SettingsDropdown(
+                    value = SpeedTier.normalize(settings.speedTier),
+                    options = listOf(SpeedTier.STANDARD, SpeedTier.BOOST, SpeedTier.OVERLOAD),
+                    label = { k.tierLabel(it) },
+                    onSelect = { tier ->
+                        onUpdate(
+                            settings.copy(
+                                speedTier = tier,
+                                defaultThreads = SpeedTier.clamp(settings.defaultThreads, tier).coerceAtLeast(1),
+                            ),
+                        )
+                    },
+                )
+                Text(
+                    k.tierHint(SpeedTier.normalize(settings.speedTier)),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = FlowDownColors.MutedForeground,
+                )
+
+                Spacer(Modifier.height(16.dp))
+                Text(k.hddCapTitle, style = MaterialTheme.typography.bodySmall, color = FlowDownColors.Foreground)
+                Spacer(Modifier.height(8.dp))
+                SettingsDropdown(
+                    value = settings.hddMaxConcurrency,
+                    options = listOf(8, 16, 24, 32, 64, 128),
+                    label = { k.hddCapLabel(it) },
+                    onSelect = { onUpdate(settings.copy(hddMaxConcurrency = it)) },
+                )
+                Text(
+                    k.hddCapDesc,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = FlowDownColors.MutedForeground,
+                )
+
+                Spacer(Modifier.height(12.dp))
+                SwitchRow(
+                    title = k.autoRetryTitle,
+                    subtitle = k.autoRetryDesc,
+                    checked = settings.autoRetryFailedTasks,
+                ) { onUpdate(settings.copy(autoRetryFailedTasks = it)) }
+
+                Spacer(Modifier.height(12.dp))
+                Text(k.panBudgetTitle, style = MaterialTheme.typography.bodySmall, color = FlowDownColors.Foreground)
+                Text(k.panBudgetDesc, style = MaterialTheme.typography.labelSmall, color = FlowDownColors.MutedForeground)
+                Spacer(Modifier.height(8.dp))
+                val budgetOptions = PanConnBudget.PRESETS
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text(k.quarkBudgetLabel, style = MaterialTheme.typography.labelSmall, color = FlowDownColors.Foreground)
+                        Spacer(Modifier.height(6.dp))
+                        SettingsDropdown(
+                            value = settings.quarkConnectionBudget,
+                            options = budgetOptions,
+                            label = { k.budgetLabel(it) },
+                            onSelect = { onUpdate(settings.copy(quarkConnectionBudget = it)) },
+                        )
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(k.ucBudgetLabel, style = MaterialTheme.typography.labelSmall, color = FlowDownColors.Foreground)
+                        Spacer(Modifier.height(6.dp))
+                        SettingsDropdown(
+                            value = settings.ucConnectionBudget,
+                            options = budgetOptions,
+                            label = { k.budgetLabel(it) },
+                            onSelect = { onUpdate(settings.copy(ucConnectionBudget = it)) },
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    Column(Modifier.weight(1f)) {
+                        Text(k.aliyunBudgetLabel, style = MaterialTheme.typography.labelSmall, color = FlowDownColors.Foreground)
+                        Spacer(Modifier.height(6.dp))
+                        SettingsDropdown(
+                            value = settings.aliyunConnectionBudget,
+                            options = budgetOptions,
+                            label = { k.budgetLabel(it) },
+                            onSelect = { onUpdate(settings.copy(aliyunConnectionBudget = it)) },
+                        )
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(k.xunleiBudgetLabel, style = MaterialTheme.typography.labelSmall, color = FlowDownColors.Foreground)
+                        Spacer(Modifier.height(6.dp))
+                        SettingsDropdown(
+                            value = settings.xunleiConnectionBudget,
+                            options = budgetOptions,
+                            label = { k.budgetLabel(it) },
+                            onSelect = { onUpdate(settings.copy(xunleiConnectionBudget = it)) },
+                        )
+                    }
+                }
+                Text(
+                    k.panBudgetHint,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = FlowDownColors.MutedForeground,
+                )
             }
 
             SettingsCard(

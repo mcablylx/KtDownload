@@ -8,8 +8,11 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import top.mcly99.dl.data.SettingsRepository
+import top.mcly99.dl.engine.DiskConnBudget
 import top.mcly99.dl.engine.DownloadEngine
 import top.mcly99.dl.engine.DownloadOperations
+import top.mcly99.dl.engine.PanConnBudget
+import top.mcly99.dl.engine.SpeedTier
 import top.mcly99.dl.engine.resolveProxy
 import top.mcly99.dl.model.AppSettings
 import top.mcly99.dl.model.DownloadTask
@@ -85,9 +88,12 @@ class DownloadViewModel(
     val speedLimit: Long get() = engine.speedLimit
     val proxyEnabled: Boolean get() = engine.proxyEnabled
     val keepHlsSegments: Boolean get() = engine.keepHlsSegments
+    val speedTier: Int get() = engine.speedTier
+    val hddMaxConcurrency: Int get() = engine.hddMaxConcurrency
+    val autoRetryEnabled: Boolean get() = engine.autoRetryEnabled
 
-    // 可用的线程数选项
-    val availableThreadOptions = listOf(1, 2, 4, 8, 16, 32, AppConstants.MAX_THREADS)
+    // 可用线程档位随速度档位天花板变化：标准档不展示 1024/2048/3000
+    val availableThreadOptions: List<Int> get() = SpeedTier.visiblePresets(engine.speedTier)
     
     init {
         // 加载保存的设置
@@ -263,6 +269,34 @@ class DownloadViewModel(
             // 这里不再单独写盘，避免两处写入互相覆盖（P1-10）。
         }
     }
+
+    /** 切换速度档位（0 标准 / 1 输出 / 2 超载）：夹取默认线程数并补位排队任务 */
+    fun changeSpeedTier(tier: Int) {
+        engine.speedTier = SpeedTier.normalize(tier)
+        engine.downloadThreadsPerFile = SpeedTier.clamp(engine.downloadThreadsPerFile, engine.speedTier)
+            .coerceAtLeast(1)
+        engine.requestDispatch()
+    }
+
+    /** 机械盘（按物理磁盘聚合）连接软上限 */
+    fun changeHddMaxConcurrency(cap: Int) {
+        engine.hddMaxConcurrency = cap
+        engine.requestDispatch()
+    }
+
+    /** 失败任务延迟自动重试开关 */
+    fun changeAutoRetry(enabled: Boolean) {
+        engine.autoRetryEnabled = enabled
+    }
+
+    /** 设置某家网盘的连接预算 */
+    fun changePanConnectionBudget(panKind: Int, budget: Int) {
+        engine.setPanConnectionBudget(panKind, budget)
+        engine.requestDispatch()
+    }
+
+    /** 读取某家网盘当前生效的连接预算 */
+    fun panConnectionBudget(panKind: Int): Int = engine.panConnectionBudget(panKind)
     
     /**
      * 从本地文件加载设置
@@ -273,13 +307,31 @@ class DownloadViewModel(
     private fun loadSettings() {
         try {
             val settings = settingsLoader()
-            if (settings.defaultThreads in availableThreadOptions) {
+            // 档位和连接策略先于线程数校验下发：可用线程档位取决于档位天花板
+            engine.speedTier = SpeedTier.normalize(settings.speedTier)
+            engine.hddMaxConcurrency = DiskConnBudget.normalizeHddCap(settings.hddMaxConcurrency)
+            engine.autoRetryEnabled = settings.autoRetryFailedTasks
+            engine.setPanConnectionBudget(PanConnBudget.QUARK, settings.quarkConnectionBudget)
+            engine.setPanConnectionBudget(PanConnBudget.UC, settings.ucConnectionBudget)
+            engine.setPanConnectionBudget(PanConnBudget.ALIYUN, settings.aliyunConnectionBudget)
+            engine.setPanConnectionBudget(PanConnBudget.XUNLEI, settings.xunleiConnectionBudget)
+            val options = availableThreadOptions
+            if (settings.defaultThreads in options) {
                 engine.downloadThreadsPerFile = settings.defaultThreads
             } else {
-                AppLogger.warn(
-                    "DownloadViewModel",
-                    "配置里的 defaultThreads=${settings.defaultThreads} 不在可选项 $availableThreadOptions 中，沿用默认值 ${engine.downloadThreadsPerFile}",
-                )
+                val clamped = SpeedTier.clamp(settings.defaultThreads, engine.speedTier)
+                if (clamped != settings.defaultThreads && clamped in options) {
+                    engine.downloadThreadsPerFile = clamped
+                    AppLogger.info(
+                        "DownloadViewModel",
+                        "配置里的 defaultThreads=${settings.defaultThreads} 超出当前档位上限，按 $clamped 生效",
+                    )
+                } else {
+                    AppLogger.warn(
+                        "DownloadViewModel",
+                        "配置里的 defaultThreads=${settings.defaultThreads} 不在可选项 $options 中，沿用默认值 ${engine.downloadThreadsPerFile}",
+                    )
+                }
             }
             if (settings.maxConcurrent > 0) {
                 engine.maxConcurrentDownloads = settings.maxConcurrent

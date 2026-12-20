@@ -150,6 +150,13 @@ object DiagnosticBundle {
         appendLine("keepHlsSegments=${settings.keepHlsSegments}")
         appendLine("probeMediaSize=${settings.probeMediaSize}")
         appendLine("deepCatchEnabled=${settings.deepCatchEnabled}")
+        appendLine("speedTier=${settings.speedTier}")
+        appendLine("hddMaxConcurrency=${settings.hddMaxConcurrency}")
+        appendLine("autoRetryFailedTasks=${settings.autoRetryFailedTasks}")
+        appendLine("quarkConnectionBudget=${settings.quarkConnectionBudget}")
+        appendLine("ucConnectionBudget=${settings.ucConnectionBudget}")
+        appendLine("aliyunConnectionBudget=${settings.aliyunConnectionBudget}")
+        appendLine("xunleiConnectionBudget=${settings.xunleiConnectionBudget}")
         appendLine("theme=${settings.theme}")
         appendLine("language=${settings.language}")
     }

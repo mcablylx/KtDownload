@@ -13,7 +13,7 @@ license consequences:
 | VLC / libvlc | dynamically linked via JNA | LGPL-2.1 §6 obligations (replaceable binary) |
 | JCEF / Chromium | dynamically loaded native binaries, in-app browser | Apache-2.0 / BSD-style notices (see below) |
 | **YunX-Desktop resolver** | **source compiled into the app** | **AGPL-3.0 covers the whole program — see below** |
-| **GeZi-downloader no-save protocol** | **protocol adaptation compiled into the app** | **AGPL-3.0 — see below** |
+| **GeZi-downloader no-save protocol & kernel policy** | **protocol/strategy adaptation compiled into the app** | **AGPL-3.0 — see below** |
 
 > ✅ Resolved in the GitHub-bound `KtDownload` export: the root `LICENSE` is now
 > **AGPL-3.0**, covering the whole combined work including the YunX-derived resolver.
@@ -396,15 +396,15 @@ bilingual component parity and the existence of the four bundled license texts.
 **This closes the attribution TODO; the relicense decision was completed in the
 GitHub-bound export by changing the root `LICENSE` to AGPL-3.0.**
 
-## GeZi-downloader no-save protocol (AGPL-3.0)
+## GeZi-downloader no-save protocol & kernel policy (AGPL-3.0)
 
 | Field | Value |
 | --- | --- |
 | Component | GeZi-downloader — 格子下载器 |
 | Snapshot | `main` branch, commit `3fbdc862637c6de8da2e3d5fd22b66d237721ec8` (2026-12-06) |
 | License | GNU Affero General Public License v3.0 (AGPL-3.0) |
-| Purpose | Cloud-share no-save download protocol knowledge (Aliyun / Xunlei; Quark / UC flow review) |
-| Integration | Protocol adaptation compiled into the app, not a verbatim C# port |
+| Purpose | Cloud-share no-save download protocol knowledge and download-kernel / disk-policy strategies (speed tiers, per-drive budgets, HDD aggregation, delayed retry) |
+| Integration | Protocol and strategy adaptation compiled into the app, not a verbatim C# port |
 | Source | <https://github.com/huaotem-bot/GeZi-downloader> |
 | Attribution | [`third-party/gezi-downloader/SOURCE.txt`](third-party/gezi-downloader/SOURCE.txt) |
 | Full text | `third-party/gezi-downloader/LICENSE.txt`, `resources/common/gezi-downloader/LICENSE.txt` |
@@ -415,12 +415,17 @@ KtDownload's share resolver already covered Quark and UC no-save downloads. The
 - Aliyun Drive: `share_token` → `list_by_share` → `get_share_link_download_url`,
   with a 4-hour CDN URL and `Referer: https://www.alipan.com/`;
 - Xunlei: share entries carrying `web_content_link` or `link.url` are downloaded
-  directly; entries without a direct URL still use the existing transfer path.
+  directly; entries without a direct URL still use the existing transfer path;
+- Download kernel / disk policy: three speed tiers (512 / 1024 / 3000 connection
+  ceilings), per-drive connection budgets (Quark 512 / UC 256 / Aliyun 64 /
+  Xunlei 16), per-physical-disk HDD soft caps, and delayed auto-retry for
+  retryable failures (180 s, up to 2 rounds).
 
-The Kotlin implementation is a protocol-level adaptation in
-`data/network/Aliyun*.kt`, `data/repository/AliyunResolveRepository.kt`, and the
-`directUrl` branches in `XunleiApi.kt` / `XunleiResolveRepository.kt`. No GeZi
-C# source was copied into the repository.
+The Kotlin implementation is a protocol/strategy-level adaptation in
+`data/network/Aliyun*.kt`, `data/repository/AliyunResolveRepository.kt`, the
+`directUrl` branches in `XunleiApi.kt` / `XunleiResolveRepository.kt`, and
+`engine/SpeedTier.kt`, `engine/PanConnBudget.kt`, `engine/DiskMedia.kt`,
+`engine/AutoRetryPolicy.kt`. No GeZi C# source was copied into the repository.
 
 ### Upstream disclaimer, carried forward
 

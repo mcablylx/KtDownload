@@ -26,6 +26,7 @@ import top.mcly99.dl.data.network.UpdateChecker
 import top.mcly99.dl.data.network.UpdateDownloader
 import top.mcly99.dl.data.network.UpdateInfo
 import top.mcly99.dl.data.network.UpdateInstaller
+import top.mcly99.dl.engine.PanConnBudget
 import top.mcly99.dl.engine.extractFileName
 import top.mcly99.dl.engine.resolveProxy
 import top.mcly99.dl.engine.sanitizeDownloadFileName
@@ -560,8 +561,30 @@ class AppViewModel {
         if (old == null || old.maxConcurrent != newSettings.maxConcurrent) {
             downloads.changeMaxConcurrent(newSettings.maxConcurrent)
         }
+        // 档位必须先于线程数下发：可用线程档位取决于档位天花板
+        if (old == null || old.speedTier != newSettings.speedTier) {
+            downloads.changeSpeedTier(newSettings.speedTier)
+        }
         if (old == null || old.defaultThreads != newSettings.defaultThreads) {
             downloads.changeDownloadThreads(newSettings.defaultThreads)
+        }
+        if (old == null || old.hddMaxConcurrency != newSettings.hddMaxConcurrency) {
+            downloads.changeHddMaxConcurrency(newSettings.hddMaxConcurrency)
+        }
+        if (old == null || old.autoRetryFailedTasks != newSettings.autoRetryFailedTasks) {
+            downloads.changeAutoRetry(newSettings.autoRetryFailedTasks)
+        }
+        if (old == null || old.quarkConnectionBudget != newSettings.quarkConnectionBudget) {
+            downloads.changePanConnectionBudget(PanConnBudget.QUARK, newSettings.quarkConnectionBudget)
+        }
+        if (old == null || old.ucConnectionBudget != newSettings.ucConnectionBudget) {
+            downloads.changePanConnectionBudget(PanConnBudget.UC, newSettings.ucConnectionBudget)
+        }
+        if (old == null || old.aliyunConnectionBudget != newSettings.aliyunConnectionBudget) {
+            downloads.changePanConnectionBudget(PanConnBudget.ALIYUN, newSettings.aliyunConnectionBudget)
+        }
+        if (old == null || old.xunleiConnectionBudget != newSettings.xunleiConnectionBudget) {
+            downloads.changePanConnectionBudget(PanConnBudget.XUNLEI, newSettings.xunleiConnectionBudget)
         }
         if (old == null || old.speedLimit != newSettings.speedLimit) {
             downloads.applySpeedLimit(newSettings.speedLimit)

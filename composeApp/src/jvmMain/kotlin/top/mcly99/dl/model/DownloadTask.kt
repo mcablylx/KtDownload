@@ -102,6 +102,11 @@ data class DownloadTask(
     val etag: String? = null,
     /** 远端实体的 `Last-Modified`；服务器不给 `ETag` 时靠它兜底，语义同 [etag] */
     val lastModified: String? = null,
+    /**
+     * 已自动重试的轮数（连接类失败 3 分钟后自动重来，最多 [top.mcly99.dl.engine.AutoRetryPolicy.MAX_ROUNDS] 轮）。
+     * 落盘保存，重启后不会无限制地继续自动重试；用户手动重试时清零。
+     */
+    val autoRetryRounds: Int = 0,
 ) {
     /** 把两个字段打包成引擎与清单共用的一份指纹（只在引擎内部用，不对外暴露） */
     internal val fingerprint: ContentFingerprint

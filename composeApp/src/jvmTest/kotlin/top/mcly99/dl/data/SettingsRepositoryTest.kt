@@ -235,4 +235,60 @@ class SettingsRepositoryTest {
         val props = Properties().apply { setProperty("deepCatchEnabledV2", "yes") }
         assertTrue(SettingsRepository.fromProperties(props).deepCatchEnabled)
     }
+
+    // ------------------------------------------------ 下载内核与磁盘策略
+
+    @Test
+    fun kernel_policy_defaults_match_gezi_alignment() {
+        val s = SettingsRepository.fromProperties(Properties())
+        assertEquals(0, s.speedTier)
+        assertEquals(32, s.hddMaxConcurrency)
+        assertTrue(s.autoRetryFailedTasks)
+        assertEquals(512, s.quarkConnectionBudget)
+        assertEquals(256, s.ucConnectionBudget)
+        assertEquals(64, s.aliyunConnectionBudget)
+        assertEquals(16, s.xunleiConnectionBudget)
+    }
+
+    @Test
+    fun kernel_policy_round_trips_through_properties() {
+        val original = AppSettings(
+            speedTier = 2,
+            hddMaxConcurrency = 64,
+            autoRetryFailedTasks = false,
+            quarkConnectionBudget = 1024,
+            ucConnectionBudget = 128,
+            aliyunConnectionBudget = 32,
+            xunleiConnectionBudget = 8,
+        )
+        val restored = SettingsRepository.fromProperties(SettingsRepository.toProperties(original))
+        assertEquals(2, restored.speedTier)
+        assertEquals(64, restored.hddMaxConcurrency)
+        assertFalse(restored.autoRetryFailedTasks)
+        assertEquals(1024, restored.quarkConnectionBudget)
+        assertEquals(128, restored.ucConnectionBudget)
+        assertEquals(32, restored.aliyunConnectionBudget)
+        assertEquals(8, restored.xunleiConnectionBudget)
+    }
+
+    @Test
+    fun malformed_kernel_policy_values_are_normalized() {
+        val props = Properties().apply {
+            setProperty("speedTier", "99")
+            setProperty("hddMaxConcurrency", "0")
+            setProperty("autoRetryFailedTasks", "yes")
+            setProperty("quarkConnectionBudget", "0")
+            setProperty("ucConnectionBudget", "-5")
+            setProperty("aliyunConnectionBudget", "99999")
+            setProperty("xunleiConnectionBudget", "not-a-number")
+        }
+        val s = SettingsRepository.fromProperties(props)
+        assertEquals(2, s.speedTier)
+        assertEquals(32, s.hddMaxConcurrency)
+        assertTrue(s.autoRetryFailedTasks)
+        assertEquals(512, s.quarkConnectionBudget)
+        assertEquals(256, s.ucConnectionBudget)
+        assertEquals(3000, s.aliyunConnectionBudget)
+        assertEquals(16, s.xunleiConnectionBudget)
+    }
 }

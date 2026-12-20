@@ -54,7 +54,7 @@ KtDownload 是一款基于 Kotlin Multiplatform 与 Compose Multiplatform（Desk
 
 - 项目地址：<https://github.com/huaotem-bot/GeZi-downloader>
 - 参考快照：`main` 分支 `3fbdc862`（2026-12-06）
-- 参考内容：阿里云盘 `share_token` / 免转存取链、迅雷分享列表直链判定，以及夸克 / UC 免转存接口复核
+- 参考内容：阿里云盘 `share_token` / 免转存取链、迅雷分享列表直链判定、夸克 / UC 免转存接口复核；以及下载内核与磁盘策略（速度档位、按网盘连接预算、机械盘探测与按盘聚合、失败延迟自动重试）
 - 来源清单：见 [`third-party/gezi-downloader/SOURCE.txt`](third-party/gezi-downloader/SOURCE.txt)
 - 许可全文：见 [`third-party/gezi-downloader/LICENSE.txt`](third-party/gezi-downloader/LICENSE.txt)
 
@@ -88,7 +88,11 @@ MDM 使用 **GPL-3.0-or-later**，本项目使用 **AGPL-3.0**。两者理论上
 
 ### 下载引擎
 
-- **多线程分块下载**：单文件可配置 1 / 2 / 4 / 8 / 16 / 32 / 64 条连接；按段并发 `Range: bytes=start-end`，所有连接**按绝对偏移写同一个 `.part` 文件**，完成后直接改名，没有合并步骤。
+- **多线程分块下载**：单文件连接数可选档位随速度档位变化（标准档最高 512、输出档最高 1024、超载档最高 3000）；按段并发 `Range: bytes=start-end`，所有连接**按绝对偏移写同一个 `.part` 文件**，完成后直接改名，没有合并步骤。
+- **速度档位（上限语义）**：标准 / 输出 / 超载三档是单文件连接上限而不是预设值，超过上限的线程数会被夹到档位天花板，界面只展示当前档位可选的线程档位。
+- **按网盘连接预算**：夸克 512 / UC 256 / 阿里云盘 64 / 迅雷 16（均可配置），同一网盘同时跑多个任务时按任务数均分预算，避免混在一起互相抢额度。
+- **机械盘保护与按盘聚合**：跨平台探测目标磁盘介质（macOS `diskutil`、Windows PowerShell、Linux `lsblk`/`/sys`），探测失败按机械盘保守处理；同一块物理盘同时跑多个任务时按盘聚合计算单任务软上限（默认 32，可配置），防止多任务随机写拖垮磁头。
+- **失败延迟自动重试**：连接超时、5xx、限流等可重试失败等待 3 分钟后自动重来，最多 2 轮；磁盘满、4xx、空文件、凭证失效等不重试。手动重试会清零轮数，暂停/取消/删除会取消待重试定时器。
 - **动态再分段**：先下完的连接会切走最慢那段的一半继续（切点落后对方游标，保证区间不重叠），总耗时不再取决于最慢的那个分片。
 - **分段数按体积封顶**：默认每段 4 MiB，线程数是**连接上限**而不是分片数——12 MiB 的文件按 64 线程开也只切 3 段。
 - **智能策略**：HEAD 探测大小；`Range: bytes=0-0` 一次请求同时拿到总长与「是否支持分段」的结论，定方案最多 2 个请求。
@@ -290,7 +294,7 @@ bash package-macos.sh
 | --- | --- | --- | --- |
 | `downloadPath` | String | 见下 | 默认下载目录，同时作为局域网接收目录与网页上传落盘目录 |
 | `maxConcurrent` | Int | `3` | 同时下载的最大任务数 |
-| `defaultThreads` | Int | `8` | 新任务默认线程数，可选 1/2/4/8/16/32/64 |
+| `defaultThreads` | Int | `8` | 新任务默认线程数；界面只展示当前速度档位允许的档位（标准档 1~512） |
 | `autoStart` | Boolean | `true` | 启动时自动恢复未完成任务 |
 | `clipboardWatch` | Boolean | `true` | 监听剪贴板并自动填入添加框 |
 | `showNotifications` | Boolean | `true` | 下载完成 / 失败托盘通知 |
@@ -305,6 +309,13 @@ bash package-macos.sh
 | `keepHlsSegments` | Boolean | `false` | 合成成功后保留 HLS 分片目录 |
 | `probeMediaSize` | Boolean | `false` | 抓网页后并发探测每条结果大小 |
 | `deepCatchEnabledV2` | Boolean | `true` | 深度抓取（默认开），需本机 Chrome / Edge，无内核时自动降级；旧键 `deepCatchEnabled` 已不再读取 |
+| `speedTier` | Int | `0` | 速度档位：`0` 标准（单文件上限 512）、`1` 输出（1024）、`2` 超载（3000） |
+| `hddMaxConcurrency` | Int | `32` | 机械盘按物理磁盘聚合的连接软上限 |
+| `autoRetryFailedTasks` | Boolean | `true` | 失败任务延迟自动重试（连接类失败 3 分钟后最多 2 轮） |
+| `quarkConnectionBudget` | Int | `512` | 夸克云盘连接预算 |
+| `ucConnectionBudget` | Int | `256` | UC 网盘连接预算 |
+| `aliyunConnectionBudget` | Int | `64` | 阿里云盘连接预算 |
+| `xunleiConnectionBudget` | Int | `16` | 迅雷云盘连接预算 |
 
 默认下载目录：Windows 优先 `D:\download`，否则 `%USERPROFILE%\Downloads`；macOS / Linux 为 `~/Downloads`。
 
@@ -390,6 +401,8 @@ KtDownload/
 10. 内置二维码编码器仅支持字节模式、纠错等级 M、版本 1~10，约 270 字节以内。
 11. Windows 原生 toast 进度通知未启用，当前使用托盘气泡。
 12. 安装包约 345 MB：release 关闭代码裁剪以保住原生桥接库，`material-icons-extended` 目前也是全量（约 37 MB）；若要瘦身需先逐项验证反射入口。
+13. 磁盘介质探测依赖系统命令（3 秒超时）；探测失败或未知一律按机械盘保守限并发。机械盘软上限与网盘预算按任务启动/调度时结算，运行中的任务不会因为同盘任务数变化而中途缩减连接。
+14. 失败自动重试只对连接类错误生效（3 分钟间隔、最多 2 轮，轮数随任务落盘）；手动重试后重新计数，关闭开关或暂停/取消/删除会取消待执行的自动重试。
 
 ---
 
@@ -405,7 +418,7 @@ KtDownload/
 | VLC / libvlc | LGPL-2.1 | 经 JNA 动态链接的可替换共享库 |
 | JCEF / Chromium | Apache-2.0 / BSD-style | 运行时加载原生二进制，用于应用内网页登录 |
 | YunX-Desktop 网盘解析器 | AGPL-3.0 | 源码编译进本程序，完整来源见 `third-party/yunx-desktop/SOURCE.txt` |
-| GeZi-downloader 免转存协议实现 | AGPL-3.0 | 协议适配编译进本程序，完整来源见 `third-party/gezi-downloader/SOURCE.txt` |
+| GeZi-downloader 免转存协议与下载内核策略 | AGPL-3.0 | 协议/策略适配编译进本程序，完整来源见 `third-party/gezi-downloader/SOURCE.txt` |
 
 更详细的版本、许可、来源与合规说明见 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md)。应用内也可在“设置 → 开源许可与署名”查看相同信息。
 

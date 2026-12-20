@@ -320,6 +320,7 @@ fun AppNew(
                     onDismiss = { viewModel.closeAddDialog() },
                     defaultSavePath = settings.downloadPath,
                     defaultThreads = settings.defaultThreads,
+                    speedTier = settings.speedTier,
                     onAdd = viewModel::addDownloads,
                 )
 

@@ -174,7 +174,9 @@ class DownloadFileSupportTest {
         val totalSize = 5_000_000_000L
         val count = initialSegmentCount(totalSize = totalSize, requestedThreads = 1_000)
 
-        assertEquals(AppConstants.MAX_THREADS, count)
+        // 5 GB / 4 MiB ≈ 1192 段，请求 1000 线程时取 1000，不再被旧上限 64 截断
+        assertEquals(1_000, count)
+        assertTrue(count <= AppConstants.MAX_THREADS)
         assertEquals(totalSize, buildSegments(totalSize, count).sumOf { it.end - it.start + 1L })
     }
 
