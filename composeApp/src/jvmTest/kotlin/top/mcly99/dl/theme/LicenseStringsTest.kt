@@ -17,11 +17,11 @@ import java.io.File
 class LicenseStringsTest {
 
     @Test
-    fun both_languages_list_the_same_four_components_in_the_same_order() {
+    fun both_languages_list_the_same_five_components_in_the_same_order() {
         val zh = zhCN().licenses
         val en = enUS().licenses
-        assertEquals(4, zh.components.size)
-        assertEquals(4, en.components.size)
+        assertEquals(5, zh.components.size)
+        assertEquals(5, en.components.size)
         assertEquals(zh.components.map { it.name }, en.components.map { it.name })
         assertEquals(zh.components.map { it.license }, en.components.map { it.license })
         assertEquals(zh.components.map { it.sourceUrl }, en.components.map { it.sourceUrl })
@@ -45,14 +45,23 @@ class LicenseStringsTest {
     @Test
     fun agpl_entry_carries_the_full_upstream_attribution_in_both_languages() {
         listOf(zhCN().licenses, enUS().licenses).forEach { strings ->
-            val agpl = strings.components.single { it.license.contains("AGPL-3.0") }
-            assertTrue("tidain/YunX-Desktop" in agpl.sourceUrl)
-            assertTrue("YunX-Desktop" in agpl.name)
+            val yunx = strings.components.single { "YunX-Desktop" in it.name }
+            assertTrue("tidain/YunX-Desktop" in yunx.sourceUrl)
             listOf("56", "13,670", "v1.3.4", "00a030f7", "SOURCE.txt", "LICENSE.txt", "§5(a)/§13")
                 .forEach { marker ->
                     assertTrue(
-                        agpl.notes.contains(marker) || agpl.integration.contains(marker),
-                        "AGPL attribution is missing '$marker'",
+                        yunx.notes.contains(marker) || yunx.integration.contains(marker),
+                        "YunX attribution is missing '$marker'",
+                    )
+                }
+
+            val gezi = strings.components.single { "GeZi-downloader" in it.name }
+            assertTrue("huaotem-bot/GeZi-downloader" in gezi.sourceUrl)
+            listOf("3fbdc862", "SOURCE.txt", "LICENSE.txt", "§5(a)/§13")
+                .forEach { marker ->
+                    assertTrue(
+                        gezi.notes.contains(marker) || gezi.integration.contains(marker),
+                        "GeZi attribution is missing '$marker'",
                     )
                 }
         }
@@ -81,6 +90,7 @@ class LicenseStringsTest {
             "resources/common/ffmpeg/LICENSE.txt",
             "resources/common/vlc/COPYING.LIB.txt",
             "resources/common/yunx-desktop/LICENSE.txt",
+            "resources/common/gezi-downloader/LICENSE.txt",
         ).forEach { relative ->
             var dir: File? = File(".").absoluteFile
             var file: File? = null
@@ -96,10 +106,10 @@ class LicenseStringsTest {
             // 文件存在还不够：占位/空文件同样会让「打开许可目录」失效，且不满足 AGPL §5(a)
             val text = resolved.readText()
             assertTrue(text.length > 1000, "License file looks like a placeholder: $relative")
-            if (relative.contains("yunx-desktop")) {
+            if (relative.contains("yunx-desktop") || relative.contains("gezi-downloader")) {
                 assertTrue(
                     text.contains("GNU AFFERO GENERAL PUBLIC LICENSE"),
-                    "YunX-Desktop license must ship the full AGPL-3.0 text: $relative",
+                    "AGPL license must ship the full AGPL-3.0 text: $relative",
                 )
             }
         }

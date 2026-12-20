@@ -55,6 +55,13 @@ object CloudDriveLoginCatalog {
             note = "迅雷的登录态保存在网页本地存储里，登录成功后会自动读取；若长时间未检测到，可在下方手工粘贴 access_token",
         )
 
+        SharePlatform.ALIYUN -> CloudLoginConfig(
+            loginUrl = "https://www.alipan.com/",
+            cookieDomains = listOf("alipan.com", "aliyundrive.com"),
+            mode = CloudLoginMode.MANUAL,
+            note = "阿里云盘请在下方粘贴 refresh_token（推荐）或 access_token；完整 JSON 也可以。免转存下载通常不需要登录。",
+        )
+
         SharePlatform.BAIDU -> CloudLoginConfig(
             loginUrl = "https://pan.baidu.com/",
             cookieDomains = listOf(".baidu.com", "baidu.com"),

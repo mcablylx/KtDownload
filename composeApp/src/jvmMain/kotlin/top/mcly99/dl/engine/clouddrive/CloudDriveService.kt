@@ -2,6 +2,8 @@ package top.mcly99.dl.engine.clouddrive
 
 import top.mcly99.dl.engine.sanitizeCredentialForHeaders
 import top.mcly99.dl.data.db.XunleiAccountEntity
+import top.mcly99.dl.data.network.AliyunApi
+import top.mcly99.dl.data.network.AliyunConstants
 import top.mcly99.dl.data.network.BaiduApi
 import top.mcly99.dl.data.network.C139Api
 import top.mcly99.dl.data.network.C139Constants
@@ -29,6 +31,7 @@ import top.mcly99.dl.data.network.WebCaptchaInit
 import top.mcly99.dl.data.network.model.DownloadLink
 import top.mcly99.dl.data.network.model.ShareFile
 import top.mcly99.dl.data.network.model.ShareSession
+import top.mcly99.dl.data.repository.AliyunResolveRepository
 import top.mcly99.dl.data.repository.BaiduResolveRepository
 import top.mcly99.dl.data.repository.C139ResolveRepository
 import top.mcly99.dl.data.repository.GuangYaResolveRepository
@@ -245,6 +248,7 @@ class CloudDriveService(
     private val ucApiFactory: () -> UCApi = { UCApi() },
     private val quarkApiFactory: () -> QuarkApi = { QuarkApi() },
     private val xunleiApiFactory: () -> XunleiApi = { XunleiApi() },
+    private val aliyunApiFactory: () -> AliyunApi = { AliyunApi() },
 ) : CloudDriveApi {
 
     /** 刷新出的新凭证要写回哪儿（由 ViewModel 接到网盘列表的账号卡上） */
@@ -446,6 +450,7 @@ class CloudDriveService(
         SharePlatform.QUARK -> "夸克网盘"
         SharePlatform.UC -> "UC 网盘"
         SharePlatform.XUNLEI -> "迅雷网盘"
+        SharePlatform.ALIYUN -> "阿里云盘"
         SharePlatform.BAIDU -> "百度网盘"
         SharePlatform.C139 -> "中国移动云盘"
         SharePlatform.PAN123 -> "123 云盘"
@@ -459,6 +464,7 @@ class CloudDriveService(
     override fun rootDirFid(platform: SharePlatform): String = when (platform) {
         SharePlatform.UC -> UCConstants.DEFAULT_PDIR_FID
         SharePlatform.XUNLEI -> "0"
+        SharePlatform.ALIYUN -> AliyunConstants.ROOT_FID
         SharePlatform.BAIDU -> ""
         SharePlatform.C139 -> "0"
         SharePlatform.PAN123 -> "0"
@@ -653,6 +659,11 @@ class CloudDriveService(
         SharePlatform.UC -> ucApiFactory().let { api ->
             bindCookieSink(platform, api)
             UCResolveRepository(api)
+        }
+        // 阿里云盘：refresh_token 轮换后要写回账号池，否则下次仍是旧 token
+        SharePlatform.ALIYUN -> aliyunApiFactory().let { api ->
+            api.tokenSink = { old, new -> credentialSink?.invoke(SharePlatform.ALIYUN, old, new) }
+            AliyunResolveRepository(api)
         }
         SharePlatform.BAIDU -> BaiduResolveRepository(BaiduApi())
         SharePlatform.C139 -> C139ResolveRepository(C139Api())

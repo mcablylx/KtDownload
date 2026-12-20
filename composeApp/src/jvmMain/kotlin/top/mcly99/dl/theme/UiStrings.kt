@@ -342,7 +342,7 @@ data class UiStrings(
     val logsDesc: String,
     val openLogFolder: String,
     val logFolderPath: (String) -> String,
-    /** 打开应用内的第三方署名弹窗（FFmpeg / VLC / JCEF / YunX-Desktop AGPL-3.0） */
+    /** 打开应用内的第三方署名弹窗（FFmpeg / VLC / JCEF / YunX-Desktop / GeZi-downloader） */
     val openSourceLicenses: String,
     /** 分组字段：见 [LicenseStrings]，避免继续给这个接近参数上限的 data class 平铺字段 */
     val licenses: LicenseStrings,

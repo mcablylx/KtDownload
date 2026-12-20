@@ -1,12 +1,16 @@
 package top.mcly99.dl.engine.clouddrive
 
+import top.mcly99.dl.data.network.AliyunApi
 import top.mcly99.dl.data.network.BaiduApi
 import top.mcly99.dl.data.network.QuarkApi
 import top.mcly99.dl.data.network.UCApi
+import top.mcly99.dl.data.network.XunleiApi
 import top.mcly99.dl.data.network.XunleiWebCredential
+import top.mcly99.dl.data.repository.AliyunResolveRepository
 import top.mcly99.dl.data.repository.BaiduResolveRepository
 import top.mcly99.dl.data.repository.QuarkResolveRepository
 import top.mcly99.dl.data.repository.UCResolveRepository
+import top.mcly99.dl.data.repository.XunleiResolveRepository
 import java.net.URLEncoder
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -26,6 +30,12 @@ class CloudDriveResolverContractTest {
         assertTrue(QuarkResolveRepository(QuarkApi()).supportsSeparateNoSaveLink)
         assertTrue(BaiduResolveRepository(BaiduApi()).supportsSeparateNoSaveLink)
         assertFalse(UCResolveRepository(UCApi()).supportsSeparateNoSaveLink)
+        // 迅雷：分享列表直链免转存失败后仍可回落转存；阿里：没有第二条取链路，不重复请求
+        assertTrue(
+            XunleiResolveRepository(XunleiApi(), { "at" }, { "dev" }, { "" })
+                .supportsSeparateNoSaveLink,
+        )
+        assertFalse(AliyunResolveRepository(AliyunApi()).supportsSeparateNoSaveLink)
     }
 
     @Test

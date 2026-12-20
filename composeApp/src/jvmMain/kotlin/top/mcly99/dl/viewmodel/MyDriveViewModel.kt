@@ -54,8 +54,13 @@ class MyDriveViewModel(
 ) {
     private fun t(): MyDriveStrings = stringsProvider()
 
-    /** GitHub 是代码仓库不是个人网盘，从入口里直接排除 */
-    val platforms = CloudDriveCatalog.platforms.filter { it.platform != SharePlatform.GITHUB }
+    /**
+     * GitHub 是代码仓库不是个人网盘；阿里云盘本次只接入分享免转存取链，
+     * 个人网盘文件管理还没有适配器，两个入口都直接排除，避免点开报“不支持”。
+     */
+    val platforms = CloudDriveCatalog.platforms.filter {
+        it.platform != SharePlatform.GITHUB && it.platform != SharePlatform.ALIYUN
+    }
 
     var platform by mutableStateOf<SharePlatform?>(null)
         private set

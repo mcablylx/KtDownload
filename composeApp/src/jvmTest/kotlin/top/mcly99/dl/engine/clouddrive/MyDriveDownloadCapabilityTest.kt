@@ -74,9 +74,11 @@ class MyDriveDownloadCapabilityTest {
     }
 
     @Test
-    fun every_platform_in_the_catalog_has_an_adapter() {
-        // 能力位查不到适配器会抛异常；这里保证每个非 GitHub 平台都在表里
-        val platforms = CloudDriveCatalog.platforms.map { it.platform }.filter { it != SharePlatform.GITHUB }
-        assertEquals(platforms.toSet(), adapters.keys.filter { it != SharePlatform.GITHUB }.toSet())
+    fun every_platform_exposed_by_my_drive_has_an_adapter() {
+        // 能力位查不到适配器会抛异常；这里保证「我的网盘」入口里的每个平台都在表里。
+        // GitHub 是代码仓库入口，阿里云盘本次只接入分享免转存下载，两者都不进入我的网盘。
+        val excluded = setOf(SharePlatform.GITHUB, SharePlatform.ALIYUN)
+        val platforms = CloudDriveCatalog.platforms.map { it.platform }.filterNot { it in excluded }
+        assertEquals(platforms.toSet(), adapters.keys.filterNot { it in excluded }.toSet())
     }
 }

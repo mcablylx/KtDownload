@@ -895,7 +895,11 @@ class XunleiApi(
                     isdir = item.optString("kind") == "drive#folder",
                     pdirFid = item.optString("parent_id"),
                     fidToken = "",
-                    modifyTime = item.optString("modified_time")
+                    modifyTime = item.optString("modified_time"),
+                    // 免转存：部分分享条目自带文件直链，只认这两个明确是文件地址的位置。
+                    // medias[].link.url 是转码播放链，不能当原始文件直链用。
+                    directUrl = item.optString("web_content_link")
+                        .ifBlank { item.optJSONObject("link")?.optString("url").orEmpty() }
                 )
             )
         }

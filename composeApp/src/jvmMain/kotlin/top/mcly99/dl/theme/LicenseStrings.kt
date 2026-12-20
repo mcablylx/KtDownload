@@ -41,8 +41,8 @@ internal val zhCNLicenses = LicenseStrings(
     title = "开源许可与第三方署名",
     subtitle = "本程序使用了下列第三方组件。许可全文随安装包分发，可点击下方按钮打开所在目录。",
     warning = "本项目整体以 GNU AGPL-3.0 开源，完整对应源代码按 AGPL-3.0 §13 随本仓库提供。" +
-        "YunX-Desktop 网盘解析器以 AGPL-3.0 源码编译进程序，根 LICENSE 已统一为 AGPL-3.0；" +
-        "上游署名与修改记录见 SOURCE.txt。",
+        "YunX-Desktop 网盘解析器与 GeZi-downloader 免转存协议实现均以 AGPL-3.0 源码编译进程序，" +
+        "根 LICENSE 已统一为 AGPL-3.0；上游署名与修改记录见各自 SOURCE.txt。",
     licenseLabel = "许可证",
     integrationLabel = "集成方式",
     openUpstream = "打开上游源码",
@@ -83,6 +83,15 @@ internal val zhCNLicenses = LicenseStrings(
                 "逐项改动与快照 SHA-256 见 third-party/yunx-desktop/SOURCE.txt；许可全文见 " +
                 "resources/common/yunx-desktop/LICENSE.txt。本条署名为 AGPL-3.0 §5(a)/§13 要求。",
         ),
+        LicenseEntry(
+            name = "GeZi-downloader no-save protocol",
+            license = "GNU AGPL-3.0",
+            integration = "协议适配编译进本程序：阿里云盘免转存取链 + 迅雷分享直链判定",
+            sourceUrl = "https://github.com/huaotem-bot/GeZi-downloader",
+            notes = "快照 commit 3fbdc862（2026-12-06），参考 docs/MULTI-PAN.md 与四网盘客户端实现；" +
+                "协议对照与适配文件清单见 third-party/gezi-downloader/SOURCE.txt；许可全文见 " +
+                "resources/common/gezi-downloader/LICENSE.txt。本条署名为 AGPL-3.0 §5(a)/§13 要求。",
+        ),
     ),
 )
 
@@ -91,9 +100,9 @@ internal val enUSLicenses = LicenseStrings(
     subtitle = "This application uses the third-party components below. Full license texts ship " +
         "with the package; use the button below to open their folder.",
     warning = "This project as a whole is licensed under GNU AGPL-3.0; the complete Corresponding " +
-        "Source is provided in this repository under AGPL-3.0 §13. The YunX-Desktop resolver " +
-        "is AGPL-3.0 source compiled into the program, the root LICENSE is AGPL-3.0, and " +
-        "upstream attribution is recorded in SOURCE.txt.",
+        "Source is provided in this repository under AGPL-3.0 §13. The YunX-Desktop resolver and " +
+        "the GeZi-downloader no-save protocol adaptation are AGPL-3.0 source compiled into the " +
+        "program, the root LICENSE is AGPL-3.0, and upstream attribution is recorded in SOURCE.txt.",
     licenseLabel = "License",
     integrationLabel = "Integration",
     openUpstream = "Open upstream source",
@@ -137,6 +146,15 @@ internal val enUSLicenses = LicenseStrings(
                 "third-party/yunx-desktop/SOURCE.txt; full license text: " +
                 "resources/common/yunx-desktop/LICENSE.txt. This attribution is required by " +
                 "AGPL-3.0 §5(a)/§13.",
+        ),
+        LicenseEntry(
+            name = "GeZi-downloader no-save protocol",
+            license = "GNU AGPL-3.0",
+            integration = "Protocol adaptation compiled into this program: Aliyun no-save links + Xunlei share direct URLs",
+            sourceUrl = "https://github.com/huaotem-bot/GeZi-downloader",
+            notes = "Snapshot commit 3fbdc862 (2026-12-06), based on docs/MULTI-PAN.md and the four " +
+                "provider clients. Protocol notes and adapted file list: third-party/gezi-downloader/SOURCE.txt; " +
+                "full license text: resources/common/gezi-downloader/LICENSE.txt. Required by AGPL-3.0 §5(a)/§13.",
         ),
     ),
 )

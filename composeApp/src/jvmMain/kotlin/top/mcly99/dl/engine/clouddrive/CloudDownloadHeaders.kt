@@ -1,5 +1,6 @@
 package top.mcly99.dl.engine.clouddrive
 
+import top.mcly99.dl.data.network.AliyunConstants
 import top.mcly99.dl.data.network.BaiduConstants
 import top.mcly99.dl.data.network.C139Constants
 import top.mcly99.dl.data.network.GuangYaConstants
@@ -80,6 +81,12 @@ data class CloudDownloadHeaders(
                     cookie = session.nonBlank,
                 )
 
+                // 阿里云盘：OSS 直链把 Referer 算进签名，必须用 alipan.com 且不要带 Cookie
+                SharePlatform.ALIYUN -> CloudDownloadHeaders(
+                    userAgent = AliyunConstants.DOWNLOAD_UA,
+                    referer = AliyunConstants.DOWNLOAD_REFERER,
+                )
+
                 // 百度：大文件直链要求 netdisk 客户端 UA + 登录 Cookie
                 SharePlatform.BAIDU -> CloudDownloadHeaders(
                     userAgent = BaiduConstants.UA_NETDISK,
@@ -148,6 +155,7 @@ data class CloudDownloadHeaders(
         fun refererFor(platform: SharePlatform): String = when (platform) {
             SharePlatform.QUARK -> QuarkConstants.DOWNLOAD_REFERER
             SharePlatform.UC -> UCConstants.DOWNLOAD_REFERER
+            SharePlatform.ALIYUN -> AliyunConstants.DOWNLOAD_REFERER
             SharePlatform.BAIDU -> "https://pan.baidu.com/"
             SharePlatform.XUNLEI -> "https://pan.xunlei.com/"
             SharePlatform.C139 -> "https://yun.139.com/"

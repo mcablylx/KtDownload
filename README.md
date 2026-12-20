@@ -1,6 +1,6 @@
 # KtDownload 使用与开发说明
 
-> 当前版本：**1.0.9**（发版时需与 `gradle.properties` 的 `appVersion` 同步；应用内版本由构建期生成的 `APP_VERSION` 注入，见 `composeApp/build.gradle.kts` 的 `generateVersionFile`）  
+> 当前版本：**1.0.10**（发版时需与 `gradle.properties` 的 `appVersion` 同步；应用内版本由构建期生成的 `APP_VERSION` 注入，见 `composeApp/build.gradle.kts` 的 `generateVersionFile`）  
 > 工程名称：`KtDownload`  
 > 应用名称：KtDownload  
 > 开源协议：**GNU Affero General Public License v3.0（AGPL-3.0）**  
@@ -34,7 +34,7 @@ KtDownload 是一款基于 Kotlin Multiplatform 与 Compose Multiplatform（Desk
 | 下载引擎 | HTTP/HTTPS 多线程分块下载、M3U8/HLS 流媒体下载、断点续传、并发队列、限速与代理 |
 | 抓网页 | 从网页中解析 m3u8 / mp4 等媒体地址，支持静态解析与基于本机浏览器的深度抓取 |
 | 在线观看 | 应用内直接播放媒体地址，支持 HLS 清晰度切换与直播/点播分流 |
-| 我的网盘 | 统一页面管理 10 个主流网盘平台的文件、账号、直链下载与转存 |
+| 我的网盘 | 统一页面管理 11 个主流网盘平台的文件、账号、直链下载与转存；夸克 / UC / 阿里云盘 / 迅雷支持解析后免转存下载 |
 | 局域网传输 | UDP 设备发现、TCP 点对点发送文件、内置 HTTP 网页上传服务 |
 | 桌面集成 | 系统托盘、通知、剪贴板监听、单实例保护、中英双语、深浅主题 |
 
@@ -50,7 +50,15 @@ KtDownload 是一款基于 Kotlin Multiplatform 与 Compose Multiplatform（Desk
 - 来源清单：见 [`third-party/yunx-desktop/SOURCE.txt`](third-party/yunx-desktop/SOURCE.txt)
 - 许可全文：见 [`third-party/yunx-desktop/LICENSE.txt`](third-party/yunx-desktop/LICENSE.txt)
 
-YunX-Desktop 使用 **AGPL-3.0** 协议。由于 AGPL-3.0 的代码以源码形式编译进同一个程序，整体分发必须采用与 AGPL-3.0 兼容的许可，单纯的 MIT 声明无法覆盖，二者存在 copyleft 冲突。
+网盘「解析后免转存下载」能力还参考了开源项目 **GeZi-downloader** 的协议实现：
+
+- 项目地址：<https://github.com/huaotem-bot/GeZi-downloader>
+- 参考快照：`main` 分支 `3fbdc862`（2026-12-06）
+- 参考内容：阿里云盘 `share_token` / 免转存取链、迅雷分享列表直链判定，以及夸克 / UC 免转存接口复核
+- 来源清单：见 [`third-party/gezi-downloader/SOURCE.txt`](third-party/gezi-downloader/SOURCE.txt)
+- 许可全文：见 [`third-party/gezi-downloader/LICENSE.txt`](third-party/gezi-downloader/LICENSE.txt)
+
+YunX-Desktop 与 GeZi-downloader 均使用 **AGPL-3.0** 协议。由于 AGPL-3.0 的代码以源码形式编译进同一个程序，整体分发必须采用与 AGPL-3.0 兼容的许可，单纯的 MIT 声明无法覆盖，二者存在 copyleft 冲突。
 
 本新工程已按以下方式解决冲突：
 
@@ -137,7 +145,8 @@ MDM 使用 **GPL-3.0-or-later**，本项目使用 **AGPL-3.0**。两者理论上
 
 ### 我的网盘
 
-- 统一页面覆盖 10 个网盘平台：夸克、UC、迅雷、百度网盘、中国移动 139、123 云盘、115、光鸭、蓝奏优享、蓝奏云；GitHub 作为代码仓库入口单独处理。
+- 统一页面覆盖 11 个网盘平台：夸克、UC、迅雷、阿里云盘、百度网盘、中国移动 139、123 云盘、115、光鸭、蓝奏优享、蓝奏云；GitHub 作为代码仓库入口单独处理。
+- 阿里云盘目前接入分享解析与免转存下载（无需在网盘里转存文件）；个人文件管理入口暂不开放。
 - 支持登录状态展示、加密多账号池、主账号切换与按文件轮换账号取链。
 - 应用内嵌 JCEF 浏览器完成平台登录，不调用系统浏览器；登录完成后左侧列表与右侧内容同步刷新。
 - 读取失败时红字下方提供“去网页重新登录”，直接进入该平台的应用内登录页，不必退回云盘卡片重找平台。
@@ -146,6 +155,7 @@ MDM 使用 **GPL-3.0-or-later**，本项目使用 **AGPL-3.0**。两者理论上
 - 每个平台按能力位显示按钮：不支持的操作直接隐藏，而不是点击后再报错。
 - 网盘文件优先使用文件列表中的真实大小，避免取链接口占位值把任务总大小压成几 KB；容量在删除、转存、新建文件夹后自动刷新。
 - 网盘直链下载携带逐平台请求头（UA、Referer、Origin、Sec-Ch-Ua），Cookie 不写入任务文件。
+- 免转存下载：夸克 / UC 直接用分享凭证换直链；阿里云盘用 `share_token` 取 4 小时直链；迅雷在分享列表自带直链时直接下载，没有直链才回落到转存取链。整个过程不往用户网盘里复制文件。
 - 支持口令加密的账号备份与恢复、一键诊断包与崩溃日志归档。
 
 ### 局域网传输
@@ -395,6 +405,7 @@ KtDownload/
 | VLC / libvlc | LGPL-2.1 | 经 JNA 动态链接的可替换共享库 |
 | JCEF / Chromium | Apache-2.0 / BSD-style | 运行时加载原生二进制，用于应用内网页登录 |
 | YunX-Desktop 网盘解析器 | AGPL-3.0 | 源码编译进本程序，完整来源见 `third-party/yunx-desktop/SOURCE.txt` |
+| GeZi-downloader 免转存协议实现 | AGPL-3.0 | 协议适配编译进本程序，完整来源见 `third-party/gezi-downloader/SOURCE.txt` |
 
 更详细的版本、许可、来源与合规说明见 [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md)。应用内也可在“设置 → 开源许可与署名”查看相同信息。
 

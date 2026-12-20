@@ -56,8 +56,9 @@ class CloudDriveAccountsTest {
             .toSet()
         assertEquals(
             setOf(
-                SharePlatform.QUARK, SharePlatform.UC, SharePlatform.GUANGYA,
-                SharePlatform.ILANZOU, SharePlatform.LANZOU, SharePlatform.GITHUB,
+                SharePlatform.QUARK, SharePlatform.UC, SharePlatform.ALIYUN,
+                SharePlatform.GUANGYA, SharePlatform.ILANZOU, SharePlatform.LANZOU,
+                SharePlatform.GITHUB,
             ),
             guestDownload,
         )

@@ -36,7 +36,12 @@ data class ShareFile(
     val isdir: Boolean,
     val pdirFid: String,
     val fidToken: String,
-    val modifyTime: String = ""
+    val modifyTime: String = "",
+    /**
+     * 分享列表条目自带的直链（目前只有迅雷部分文件会下发）。
+     * 有值时可直接下载，不需要转存到用户网盘。
+     */
+    val directUrl: String = ""
 )
 
 /**

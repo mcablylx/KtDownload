@@ -9,7 +9,7 @@
 package top.mcly99.dl.data.network
 
 /** 网盘平台 */
-enum class SharePlatform { QUARK, UC, XUNLEI, BAIDU, C139, PAN123, PAN115, GUANGYA, ILANZOU, LANZOU, GITHUB }
+enum class SharePlatform { QUARK, UC, XUNLEI, ALIYUN, BAIDU, C139, PAN123, PAN115, GUANGYA, ILANZOU, LANZOU, GITHUB }
 
 /**
  * 解析结果：share_id + 提取码 + 平台。
@@ -30,6 +30,9 @@ object ShareLinkParser {
     private val quarkShareIdRegex = Regex("""pan\.quark\.cn/s/([A-Za-z0-9]+)""", RegexOption.IGNORE_CASE)
     private val ucShareIdRegex = Regex("""drive\.uc\.cn/s/([A-Za-z0-9]+)""", RegexOption.IGNORE_CASE)
     private val xunleiShareIdRegex = Regex("""pan\.xunlei\.com/s/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+    // 阿里云盘分享链接：alipan.com / aliyundrive.com，可带 www；share_id 允许字母数字与中划线。
+    private val aliyunShareIdRegex =
+        Regex("""(?:www\.)?(?:alipan|aliyundrive)\.com/s/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
     private val baiduShareIdRegex = Regex("""pan\.baidu\.com/s/(1[A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
     private val c139ShareIdRegex = Regex("""yun\.139\.com/shareweb/.*?/w/i/([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
     // 123 云盘分享链接（抓包 + alist 实践综合，文档 §4.1）：
@@ -83,6 +86,12 @@ object ShareLinkParser {
             val pwd = pwdInUrlRegex.find(url)?.groupValues?.getOrNull(1)
                 ?: pwdInTextRegex.find(text)?.groupValues?.getOrNull(1)
             return ParsedShare(shareId = sid, pwd = pwd, platform = SharePlatform.XUNLEI)
+        }
+        // 阿里云盘链接：https://www.alipan.com/s/xxx?pwd=xxxx（也兼容 aliyundrive.com）
+        aliyunShareIdRegex.find(url)?.groupValues?.getOrNull(1)?.let { sid ->
+            val pwd = pwdInUrlRegex.find(url)?.groupValues?.getOrNull(1)
+                ?: pwdInTextRegex.find(text)?.groupValues?.getOrNull(1)
+            return ParsedShare(shareId = sid, pwd = pwd, platform = SharePlatform.ALIYUN)
         }
         // 百度链接：https://pan.baidu.com/s/1xxxxx?pwd=xxxx
         baiduShareIdRegex.find(url)?.groupValues?.getOrNull(1)?.let { sid ->

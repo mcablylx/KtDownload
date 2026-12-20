@@ -60,6 +60,10 @@ object CloudDriveCatalog {
             "https://pan.xunlei.com/", "access token", true, false, true,
         ),
         CloudDrivePlatformInfo(
+            SharePlatform.ALIYUN, "阿里云盘", "阿", "www.alipan.com",
+            "https://www.alipan.com/", "refresh_token / access_token", true, true, false,
+        ),
+        CloudDrivePlatformInfo(
             SharePlatform.BAIDU, "百度网盘", "度", "pan.baidu.com",
             "https://pan.baidu.com/", "Cookie", true, false, true,
         ),

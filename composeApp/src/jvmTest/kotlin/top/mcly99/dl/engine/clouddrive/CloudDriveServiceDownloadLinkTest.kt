@@ -5,6 +5,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import top.mcly99.dl.data.network.AliyunConstants
 import top.mcly99.dl.data.network.C139Constants
 import top.mcly99.dl.data.network.LanzouConstants
 import top.mcly99.dl.data.network.Pan115Constants
@@ -180,6 +181,19 @@ class CloudDriveServiceDownloadLinkTest {
         assertEquals(UCConstants.WEB_ORIGIN, result.origin)
         assertEquals(UCConstants.DOWNLOAD_REFERER, result.referer)
         assertEquals("cookie", result.cookie)
+    }
+
+    @Test
+    fun aliyun_oss_link_uses_alipan_referer_and_never_sends_the_account_token() = runTest {
+        val repo = FakeRepo().apply {
+            noSaveResult = Result.success(link("https://oss.example/aliyun-file"))
+        }
+
+        val result = service(repo).downloadLink(session, file, "rt-token", SharePlatform.ALIYUN)
+
+        assertEquals(AliyunConstants.DOWNLOAD_REFERER, result.referer)
+        assertEquals(AliyunConstants.DOWNLOAD_UA, result.userAgent)
+        assertEquals("", result.cookie)
     }
 
     @Test

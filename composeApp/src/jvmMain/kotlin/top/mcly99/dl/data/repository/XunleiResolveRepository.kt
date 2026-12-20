@@ -31,6 +31,9 @@ class XunleiResolveRepository(
     private val refreshProvider: (suspend () -> Pair<String, String>?)? = null
 ) : ShareResolveRepository {
 
+    /** 分享列表自带直链时走免转存；没有直链时 [getShareDownloadLink] 仍走转存。 */
+    override val supportsSeparateNoSaveLink: Boolean get() = true
+
     /**
      * 按 access_token 反查该账号的登录信息（多账号下载：迅雷的每次请求都必须用**该账号自己**的
      * 设备指纹与 captcha_token —— 拿主账号的设备号配另一个账号的 token，迅雷侧会直接拒）。
@@ -218,6 +221,37 @@ class XunleiResolveRepository(
             val id = identityFor(credential)
             api.getQuota(id.token, id.deviceId, id.captcha)
         }
+
+    /**
+     * 免转存：分享列表里部分文件自带 `web_content_link` / `link.url`。
+     * 这类文件直接用分享条目里的直链，不建临时目录、不转存、不占用户网盘。
+     * 没有直链时明确失败，由 [CloudDriveService] 回落到转存取链。
+     */
+    override suspend fun getShareDownloadLinkWithoutSave(
+        session: ShareSession,
+        file: ShareFile,
+        cookie: String,
+    ): Result<DownloadLink> = directLinkOf(file)?.let { Result.success(it) }
+        ?: Result.failure(IllegalStateException("该迅雷文件分享未携带直链，需要转存取链"))
+
+    /** 游客列目录同样能拿到分享直链，有直链时无需登录即可下载。 */
+    override suspend fun getGuestShareDownloadLink(
+        session: ShareSession,
+        file: ShareFile,
+    ): Result<DownloadLink> = directLinkOf(file)?.let { Result.success(it) }
+        ?: Result.failure(IllegalStateException("该迅雷文件分享未携带直链，请先登录迅雷网盘后再下载"))
+
+    private fun directLinkOf(file: ShareFile): DownloadLink? {
+        val url = file.directUrl.takeIf {
+            it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)
+        } ?: return null
+        return DownloadLink(
+            fid = file.fid,
+            filename = file.fname,
+            downloadUrl = url,
+            size = file.fsize,
+        )
+    }
 
     /** 迅雷取直链：转存 → 取详情直链 → 删除临时转存文件（直链自带签名，删除不影响下载） */
     override suspend fun getShareDownloadLink(

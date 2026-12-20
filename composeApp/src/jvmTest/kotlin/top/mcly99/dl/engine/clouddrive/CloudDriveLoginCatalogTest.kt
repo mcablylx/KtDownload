@@ -73,6 +73,7 @@ class CloudDriveLoginCatalogTest {
     @Test
     fun platforms_without_detectable_cookies_are_manual() {
         listOf(
+            SharePlatform.ALIYUN,
             SharePlatform.PAN123,
             SharePlatform.GUANGYA,
             SharePlatform.ILANZOU,

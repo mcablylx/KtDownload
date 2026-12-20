@@ -1,0 +1,40 @@
+GeZi-downloader — source attribution
+====================================
+
+Project:   GeZi-downloader — 格子下载器
+URL:       https://github.com/huaotem-bot/GeZi-downloader
+Snapshot:  main branch, commit 3fbdc862637c6de8da2e3d5fd22b66d237721ec8
+           (2026-12-06T07:01:36Z)
+License:   GNU Affero General Public License v3.0 (AGPL-3.0)
+Full text: LICENSE.txt in this directory
+
+What KtDownload uses
+--------------------
+
+KtDownload implements the "parse a cloud share, then download without copying
+it into my own drive" capability using the protocol knowledge documented in
+GeZi-downloader's `docs/MULTI-PAN.md` and the following source files:
+
+  src/GeZi.Providers/Aliyun/AliyunConstants.cs
+  src/GeZi.Providers/Aliyun/AliyunClient.cs
+  src/GeZi.Providers/Uc/UcDriveClient.cs
+  src/GeZi.Providers/Xunlei/XunleiClient.cs
+
+The Kotlin implementation is an adaptation, not a line-by-line port:
+
+  composeApp/src/jvmMain/kotlin/top/mcly99/dl/data/network/AliyunConstants.kt
+  composeApp/src/jvmMain/kotlin/top/mcly99/dl/data/network/AliyunApi.kt
+  composeApp/src/jvmMain/kotlin/top/mcly99/dl/data/repository/AliyunResolveRepository.kt
+  composeApp/src/jvmMain/kotlin/top/mcly99/dl/data/network/XunleiApi.kt  (directUrl extraction)
+  composeApp/src/jvmMain/kotlin/top/mcly99/dl/data/repository/XunleiResolveRepository.kt (no-save branch)
+
+Quark and UC no-save downloads were already provided by the separately
+attributed YunX-Desktop resolver; GeZi was only used to confirm the API flow.
+
+License effect
+--------------
+
+GeZi-downloader is AGPL-3.0, the same license as KtDownload's combined work.
+Corresponding source for the adapted parts is published in this repository;
+the upstream repository above remains the source of record for the protocol
+details and original implementation.
