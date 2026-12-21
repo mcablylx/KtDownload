@@ -24,6 +24,12 @@ import java.util.Base64
  *
  * 等待有上限（[AppConstants.UPDATE_INSTALLER_WAIT_TIMEOUT_MS]），超时也会启动安装器 ——
  * 宁可退化成旧行为，也不能让用户点了更新却什么都没发生。
+ *
+ * 安装器是 `perUserInstall = false` 的**按机器安装**包（装到 Program Files，普通用户
+ * 只有读权限），而 jpackage 产出的 exe 清单是 `asInvoker`。所以延迟启动时必须
+ * `Start-Process -Verb RunAs` 触发 UAC 提权，并显式 `-WindowStyle Normal`，否则
+ * 从隐藏的 PowerShell 拉起的安装器既写不了安装目录，也没有可见向导窗口 ——
+ * 表现就是「火绒点了允许，但安装界面没弹出来」。
  */
 object UpdateInstaller {
 
@@ -104,15 +110,32 @@ object UpdateInstaller {
     }
 
     /**
-     * 拼出「等本进程退出后再启动安装器」的 PowerShell 脚本。
+     * 拼出「等本进程退出后再提权启动安装器」的 PowerShell 脚本。
      *
-     * `Wait-Process` 在目标进程已经消失时会报错，用 `-ErrorAction SilentlyContinue`
-     * 吞掉 —— 极端情况下本进程在等待进程起来之前就没了，脚本仍然会照常启动安装器。
+     * - `Wait-Process` 在目标进程已经消失时会报错，用 `-ErrorAction SilentlyContinue`
+     *   吞掉 —— 极端情况下本进程在等待进程起来之前就没了，脚本仍然会照常启动安装器。
+     * - `-Verb RunAs`：按机器安装必须管理员权限，否则写入 Program Files 失败（1315）。
+     * - `-WindowStyle Normal`：父 PowerShell 是隐藏窗口，显式指定正常窗口，保证安装向导可见。
+     * - 启动失败（用户取消 UAC / 被安全软件拦截）时写日志并弹 MessageBox，避免用户
+     *   只看到应用消失却不知道该手动运行哪个安装包。
      */
     internal fun buildDeferredInstallerScript(pid: Long, installerPath: String, timeoutSeconds: Long): String {
         val escaped = installerPath.replace("'", "''")
-        return "Wait-Process -Id $pid -Timeout $timeoutSeconds -ErrorAction SilentlyContinue; " +
-            "Start-Process -FilePath '$escaped'"
+        return "New-Item -ItemType Directory -Force -Path (Join-Path \$env:USERPROFILE '.mclydownload\\logs') | Out-Null; " +
+            "\$log = Join-Path \$env:USERPROFILE '.mclydownload\\logs\\update-installer.log'; " +
+            "function Log(\$m) { try { Add-Content -LiteralPath \$log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + \$m) -Encoding UTF8 } catch {} }; " +
+            "Log 'wait old process pid=$pid (timeout ${timeoutSeconds}s)'; " +
+            "Wait-Process -Id $pid -Timeout $timeoutSeconds -ErrorAction SilentlyContinue; " +
+            "Log 'launch installer: $escaped'; " +
+            "try { " +
+            "\$p = Start-Process -FilePath '$escaped' -Verb RunAs -WindowStyle Normal -PassThru -ErrorAction Stop; " +
+            "Log ('installer started pid=' + \$p.Id) " +
+            "} catch { " +
+            "Log ('launch failed: ' + \$_.Exception.Message); " +
+            "try { Add-Type -AssemblyName System.Windows.Forms; " +
+            "[System.Windows.Forms.MessageBox]::Show((\"无法启动安装程序（可能取消了管理员权限或被杀毒软件拦截）：`n\" + " +
+            "\$_.Exception.Message + \"`n`n请手动右键以管理员身份运行：`n$escaped\"), 'KtDownload 更新') | Out-Null } catch {} " +
+            "}"
     }
 
     /** PowerShell `-EncodedCommand` 要求 Base64(UTF-16LE) */
