@@ -58,6 +58,8 @@ object SettingsRepository {
     private const val KEY_LAN_DISCOVERY_ENABLED = "lanDiscoveryEnabled"
     /** 网页上传是否要求访问令牌；旧配置没有此键时按开启处理（安全默认） */
     private const val KEY_LAN_REQUIRE_TOKEN = "lanRequireToken"
+    /** 局域网传输是否需要配对码；旧配置没有此键时沿用旧的令牌开关值，保持升级前后行为一致 */
+    private const val KEY_LAN_REQUIRE_PAIRING = "lanRequirePairing"
     private const val KEY_KEEP_HLS_SEGMENTS = "keepHlsSegments"
     private const val KEY_PROBE_MEDIA_SIZE = "probeMediaSize"
     /**
@@ -150,6 +152,11 @@ object SettingsRepository {
         lanServerPort = props.intOr(KEY_LAN_SERVER_PORT, defaults.lanServerPort),
         lanDiscoveryEnabled = props.boolOr(KEY_LAN_DISCOVERY_ENABLED, defaults.lanDiscoveryEnabled),
         lanRequireToken = props.boolOr(KEY_LAN_REQUIRE_TOKEN, defaults.lanRequireToken),
+        // 升级迁移：老配置只有 lanRequireToken（此前同时管网页令牌与配对码），
+        // 新键缺失时继承旧值，避免原本关闭配对的用户升级后突然被要求配对码
+        lanRequirePairing = props.getProperty(KEY_LAN_REQUIRE_PAIRING)?.toBooleanStrictOrNull()
+            ?: props.getProperty(KEY_LAN_REQUIRE_TOKEN)?.toBooleanStrictOrNull()
+            ?: defaults.lanRequirePairing,
         keepHlsSegments = props.boolOr(KEY_KEEP_HLS_SEGMENTS, defaults.keepHlsSegments),
         probeMediaSize = props.boolOr(KEY_PROBE_MEDIA_SIZE, defaults.probeMediaSize),
         deepCatchEnabled = props.boolOr(KEY_DEEP_CATCH, defaults.deepCatchEnabled),
@@ -202,6 +209,7 @@ object SettingsRepository {
         setProperty(KEY_LAN_SERVER_PORT, settings.lanServerPort.toString())
         setProperty(KEY_LAN_DISCOVERY_ENABLED, settings.lanDiscoveryEnabled.toString())
         setProperty(KEY_LAN_REQUIRE_TOKEN, settings.lanRequireToken.toString())
+        setProperty(KEY_LAN_REQUIRE_PAIRING, settings.lanRequirePairing.toString())
         setProperty(KEY_KEEP_HLS_SEGMENTS, settings.keepHlsSegments.toString())
         setProperty(KEY_PROBE_MEDIA_SIZE, settings.probeMediaSize.toString())
         setProperty(KEY_DEEP_CATCH, settings.deepCatchEnabled.toString())

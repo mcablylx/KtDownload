@@ -206,6 +206,50 @@ class SettingsRepositoryTest {
         assertTrue(SettingsRepository.fromProperties(props).lanRequireToken)
     }
 
+    // ------------------------------------------------ 局域网传输匹配码开关
+
+    @Test
+    fun lan_require_pairing_is_on_by_default_and_round_trips() {
+        assertTrue(SettingsRepository.fromProperties(Properties()).lanRequirePairing)
+
+        val off = AppSettings(lanRequirePairing = false)
+        val saved = SettingsRepository.toProperties(off)
+        assertEquals("false", saved.getProperty("lanRequirePairing"))
+        assertFalse(SettingsRepository.fromProperties(saved).lanRequirePairing)
+        assertTrue(SettingsRepository.fromProperties(SettingsRepository.toProperties(AppSettings())).lanRequirePairing)
+    }
+
+    @Test
+    fun two_lan_switches_are_independent() {
+        // 只关网页令牌不影响匹配码，只关匹配码也不影响网页令牌
+        val onlyPairingOff = SettingsRepository.fromProperties(
+            SettingsRepository.toProperties(AppSettings(lanRequirePairing = false)),
+        )
+        assertTrue(onlyPairingOff.lanRequireToken)
+        assertFalse(onlyPairingOff.lanRequirePairing)
+
+        val onlyTokenOff = SettingsRepository.fromProperties(
+            SettingsRepository.toProperties(AppSettings(lanRequireToken = false)),
+        )
+        assertFalse(onlyTokenOff.lanRequireToken)
+        assertTrue(onlyTokenOff.lanRequirePairing)
+    }
+
+    @Test
+    fun legacy_config_without_pairing_key_inherits_the_old_token_switch() {
+        // 老版本只有一个开关同时管网页令牌和配对码；升级后新键缺失时沿用旧值
+        val closed = Properties().apply { setProperty("lanRequireToken", "false") }
+        assertFalse(SettingsRepository.fromProperties(closed).lanRequirePairing)
+        val open = Properties().apply { setProperty("lanRequireToken", "true") }
+        assertTrue(SettingsRepository.fromProperties(open).lanRequirePairing)
+    }
+
+    @Test
+    fun malformed_lan_require_pairing_flag_falls_back_to_default() {
+        val props = Properties().apply { setProperty("lanRequirePairing", "no") }
+        assertTrue(SettingsRepository.fromProperties(props).lanRequirePairing)
+    }
+
     // ------------------------------------------------ 深度抓取默认开启
 
     @Test

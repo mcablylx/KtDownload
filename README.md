@@ -306,6 +306,8 @@ bash package-macos.sh
 | `speedLimit` | Long | `0` | 全局限速，字节/秒，0 表示不限速 |
 | `proxyEnabled` / `proxyHost` / `proxyPort` | Boolean / String / Int | `false` / `""` / `1080` | 下载 HTTP 代理 |
 | `lanDiscoveryEnabled` | Boolean | `true` | UDP 设备发现开关 |
+| `lanRequireToken` | Boolean | `true` | 网页上传是否需要访问令牌 |
+| `lanRequirePairing` | Boolean | `true` | 局域网设备互发文件是否需要匹配码；旧配置缺此键时沿用 `lanRequireToken` |
 | `keepHlsSegments` | Boolean | `false` | 合成成功后保留 HLS 分片目录 |
 | `probeMediaSize` | Boolean | `false` | 抓网页后并发探测每条结果大小 |
 | `deepCatchEnabledV2` | Boolean | `true` | 深度抓取（默认开），需本机 Chrome / Edge，无内核时自动降级；旧键 `deepCatchEnabled` 已不再读取 |

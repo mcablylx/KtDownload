@@ -231,20 +231,20 @@ class TransferViewModel {
         if (!enabled) devices = emptyList()
     }
 
-    /**
-     * 局域网访问控制开关（对应设置里的「需要访问令牌」）。
-     *
-     * 同时管两条链路：
-     * - 网页上传（8080）：关闭后直接 `http://ip:port/` 就能打开上传页；
-     * - 局域网发文件（9877）：关闭后同网段任何设备都能直接发文件进来。
-     *
-     * 开启时接收端会换一枚新的 6 位配对码（关闭期间旧码已经随广播敞出去了）。
-     */
-    fun setLanRequireToken(required: Boolean) {
+    /** 网页上传（8080）访问令牌开关（对应设置里的「网页上传需要访问令牌」） */
+    fun setWebRequireToken(required: Boolean) {
         webServer.applyRequireToken(required)
+        webServerUrl = if (webServerRunning) webServer.accessUrl() else ""
+    }
+
+    /**
+     * 局域网传输（9877）是否需要匹配码（对应设置里的「局域网传输需要匹配码」）。
+     *
+     * 开启时接收端换一枚新的 6 位匹配码（关闭期间旧码已经随广播敞出去了）。
+     */
+    fun setLanRequirePairing(required: Boolean) {
         engine.applyRequirePairing(required)
         pairingCode = engine.pairingCode
-        webServerUrl = if (webServerRunning) webServer.accessUrl() else ""
     }
 
     /** 本机接收配对码（开启配对时才有值），供界面展示给要发文件过来的人 */

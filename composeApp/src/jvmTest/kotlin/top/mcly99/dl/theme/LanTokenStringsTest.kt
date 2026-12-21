@@ -22,6 +22,9 @@ class LanTokenStringsTest {
         table.title,
         table.desc,
         table.risk,
+        table.pairingSwitchTitle,
+        table.pairingSwitchDesc,
+        table.pairingSwitchRisk,
         table.pairingCodeTitle,
         table.pairingCodeDesc,
         table.pairingCodeCopied,
@@ -60,9 +63,18 @@ class LanTokenStringsTest {
     }
 
     @Test
-    fun switch_text_covers_both_web_upload_and_file_receive() {
-        // 开关现在同时管 8080 网页上传与 9877 发文件，文案不能说成只管网页
-        assertTrue(zh.desc.contains("配对码"), zh.desc)
-        assertTrue(en.desc.contains("pairing code"), en.desc)
+    fun web_token_switch_only_talks_about_web_upload() {
+        // 令牌开关与匹配码开关已经拆开：令牌文案只能说网页上传，不能再把配对码算进来
+        assertFalse(zh.desc.contains("配对码"), zh.desc)
+        assertFalse(zh.desc.contains("匹配码"), zh.desc)
+        assertFalse(en.desc.contains("pairing code", ignoreCase = true), en.desc)
+    }
+
+    @Test
+    fun pairing_switch_text_covers_lan_transfer() {
+        assertTrue(zh.pairingSwitchDesc.contains("匹配码"), zh.pairingSwitchDesc)
+        assertTrue(en.pairingSwitchDesc.contains("pairing code"), en.pairingSwitchDesc)
+        assertTrue(zh.pairingSwitchRisk.contains("匹配码"), zh.pairingSwitchRisk)
+        assertTrue(en.pairingSwitchRisk.contains("pairing code", ignoreCase = true), en.pairingSwitchRisk)
     }
 }

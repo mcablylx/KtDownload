@@ -633,6 +633,19 @@ fun SettingsScreen(
                     )
                 }
                 Spacer(Modifier.height(12.dp))
+                // 局域网传输匹配码：与网页上传令牌独立，关闭后同网段任意设备都能直接发文件过来
+                SwitchRow(lt.pairingSwitchTitle, lt.pairingSwitchDesc, settings.lanRequirePairing) {
+                    onUpdate(settings.copy(lanRequirePairing = it))
+                }
+                if (!settings.lanRequirePairing) {
+                    Text(
+                        lt.pairingSwitchRisk,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = FlowDownColors.Warning,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                }
+                Spacer(Modifier.height(12.dp))
                 SwitchRow(s.deviceDiscovery, s.deviceDiscoveryDesc, settings.lanDiscoveryEnabled) {
                     onUpdate(settings.copy(lanDiscoveryEnabled = it))
                 }

@@ -611,9 +611,13 @@ class AppViewModel {
             transfer.setDiscoveryEnabled(newSettings.lanDiscoveryEnabled)
         }
         // 令牌开关要在启停服务之前下发：地址形态（带不带 /session?token=）取决于它，
-        // 服务启动后回写的 webServerUrl 才不会用错形态；9877 的配对校验也一并切换
+        // 服务启动后回写的 webServerUrl 才不会用错形态
         if (old == null || old.lanRequireToken != newSettings.lanRequireToken) {
-            transfer.setLanRequireToken(newSettings.lanRequireToken)
+            transfer.setWebRequireToken(newSettings.lanRequireToken)
+        }
+        // 局域网传输匹配码独立于网页上传令牌：只切 9877 接收端的配对校验
+        if (old == null || old.lanRequirePairing != newSettings.lanRequirePairing) {
+            transfer.setLanRequirePairing(newSettings.lanRequirePairing)
         }
         if (old == null ||
             old.lanServerEnabled != newSettings.lanServerEnabled ||

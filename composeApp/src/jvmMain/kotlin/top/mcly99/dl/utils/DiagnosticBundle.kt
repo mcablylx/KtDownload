@@ -147,6 +147,7 @@ object DiagnosticBundle {
         appendLine("lanServerEnabled=${settings.lanServerEnabled}")
         appendLine("lanServerPort=${settings.lanServerPort}")
         appendLine("lanRequireToken=${settings.lanRequireToken}")
+        appendLine("lanRequirePairing=${settings.lanRequirePairing}")
         appendLine("keepHlsSegments=${settings.keepHlsSegments}")
         appendLine("probeMediaSize=${settings.probeMediaSize}")
         appendLine("deepCatchEnabled=${settings.deepCatchEnabled}")

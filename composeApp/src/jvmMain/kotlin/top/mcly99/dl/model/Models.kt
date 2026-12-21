@@ -176,6 +176,14 @@ data class AppSettings(
      * 只影响浏览器这条链路，9877 的自动配对不受影响。
      */
     val lanRequireToken: Boolean = true,
+    /**
+     * 局域网传输（9877 设备互发文件）是否要求输入配对码，默认开。
+     *
+     * 开启时接收端在界面显示 6 位配对码，发送端必须先输入正确配对码才能传送；
+     * 关闭后同网段任何设备都能直接把文件发进本机下载目录。
+     * 与 [lanRequireToken] 相互独立：只影响设备互发，不影响 8080 网页上传。
+     */
+    val lanRequirePairing: Boolean = true,
     /** HLS 合成成功后保留 `*.hls` 分片目录，默认清理 */
     val keepHlsSegments: Boolean = false,
     /**
