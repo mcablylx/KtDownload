@@ -21,7 +21,8 @@ enum class DiskMediaKind {
  *
  * 移植自 GeZi-downloader `DiskMedia` 的「按路径判介质、探测失败按机械盘保守处理」思路
  * （AGPL-3.0，来源见 third-party/gezi-downloader），实现换成 JVM 跨平台命令探测：
- * - macOS：`diskutil info <path>` 的 `Solid State: Yes/No`；
+ * - macOS：`diskutil info <设备节点或挂载点>` 的 `Solid State: Yes/No`
+ *   （`diskutil info` 不接受普通目录，故先由 `FileStore`/`df` 解析设备与挂载点）；
  * - Windows：PowerShell 查询分区所在物理盘的 `MediaType`（SSD/HDD）；
  * - Linux：`df` 找设备，`lsblk -no ROTA` 或 `/sys/block/<disk>/queue/rotational`。
  *
@@ -93,22 +94,49 @@ object DiskMedia {
     private fun probe(path: Path, key: String): DiskMediaKind {
         val os = System.getProperty("os.name", "").lowercase()
         return when {
-            os.contains("mac") -> probeMac(path)
+            os.contains("mac") -> probeMac(path, key)
             os.contains("win") -> probeWindows(key)
             os.contains("linux") -> probeLinux(path)
             else -> DiskMediaKind.UNKNOWN
         }
     }
 
-    private fun probeMac(path: Path): DiskMediaKind {
-        val out = runCommand(listOf("diskutil", "info", existingPath(path).toString())) ?: return DiskMediaKind.UNKNOWN
-        val solidYes = Regex("""Solid State:\s*Yes""", RegexOption.IGNORE_CASE).containsMatchIn(out)
-        val solidNo = Regex("""Solid State:\s*No""", RegexOption.IGNORE_CASE).containsMatchIn(out)
-        if (solidYes) return DiskMediaKind.SSD
-        if (solidNo) return DiskMediaKind.HDD
-        if (Regex("""Media Type:\s*Solid State""", RegexOption.IGNORE_CASE).containsMatchIn(out)) return DiskMediaKind.SSD
-        if (Regex("""Media Type:\s*Rotational""", RegexOption.IGNORE_CASE).containsMatchIn(out)) return DiskMediaKind.HDD
+    private fun probeMac(path: Path, key: String): DiskMediaKind {
+        // diskutil info 只接受卷挂载点或设备节点；普通目录会返回 "Could not find disk"。
+        for (target in macInfoTargets(path, key)) {
+            val out = runCommand(listOf("diskutil", "info", target)) ?: continue
+            val kind = parseMacInfo(out)
+            if (kind != DiskMediaKind.UNKNOWN) return kind
+        }
         return DiskMediaKind.UNKNOWN
+    }
+
+    /** 生成 `diskutil info` 的候选目标：FileStore 设备节点 → df 挂载点 → 路径自身。 */
+    internal fun macInfoTargets(path: Path, key: String): List<String> {
+        val targets = LinkedHashSet<String>()
+        val device = key.substringBefore('|').trim()
+        if (device.startsWith("/dev/")) targets.add(device)
+        val existing = existingPath(path).toString()
+        val dfMount = runCommand(listOf("df", "-P", existing))
+            ?.lineSequence()
+            ?.drop(1)
+            ?.map { it.trim() }
+            ?.firstOrNull { it.isNotEmpty() }
+            ?.split(Regex("""\s+"""))
+            ?.lastOrNull()
+            ?.takeIf { it.startsWith("/") }
+        if (dfMount != null) targets.add(dfMount)
+        targets.add(existing)
+        return targets.toList()
+    }
+
+    /** 解析 `diskutil info` 输出；无法判断返回 [DiskMediaKind.UNKNOWN]。 */
+    internal fun parseMacInfo(output: String): DiskMediaKind = when {
+        Regex("""Solid State:\s*Yes""", RegexOption.IGNORE_CASE).containsMatchIn(output) -> DiskMediaKind.SSD
+        Regex("""Solid State:\s*No""", RegexOption.IGNORE_CASE).containsMatchIn(output) -> DiskMediaKind.HDD
+        Regex("""Media Type:\s*Solid State""", RegexOption.IGNORE_CASE).containsMatchIn(output) -> DiskMediaKind.SSD
+        Regex("""Media Type:\s*Rotational""", RegexOption.IGNORE_CASE).containsMatchIn(output) -> DiskMediaKind.HDD
+        else -> DiskMediaKind.UNKNOWN
     }
 
     private fun probeWindows(key: String): DiskMediaKind {

@@ -94,6 +94,7 @@ import androidx.compose.ui.unit.dp
 import top.mcly99.dl.APP_VERSION
 import top.mcly99.dl.data.defaultSettings
 import top.mcly99.dl.data.network.PlatformProxyDetector
+import top.mcly99.dl.engine.DiskConnBudget
 import top.mcly99.dl.engine.PanConnBudget
 import top.mcly99.dl.engine.SpeedTier
 import top.mcly99.dl.engine.clouddrive.CloudDriveAccountStore
@@ -282,9 +283,14 @@ fun SettingsScreen(
                 Spacer(Modifier.height(16.dp))
                 Text(k.hddCapTitle, style = MaterialTheme.typography.bodySmall, color = FlowDownColors.Foreground)
                 Spacer(Modifier.height(8.dp))
+                // 覆盖合法范围 1..3000；配置文件手填的任意合法值也合并进选项，避免下拉显示错位
+                val currentHddCap = DiskConnBudget.normalizeHddCap(settings.hddMaxConcurrency)
+                val hddCapOptions = (
+                    listOf(1, 4, 8, 16, 24, 32, 64, 128, 256, 512, 1024, 3000) + currentHddCap
+                    ).distinct().sorted()
                 SettingsDropdown(
-                    value = settings.hddMaxConcurrency,
-                    options = listOf(8, 16, 24, 32, 64, 128),
+                    value = currentHddCap,
+                    options = hddCapOptions,
                     label = { k.hddCapLabel(it) },
                     onSelect = { onUpdate(settings.copy(hddMaxConcurrency = it)) },
                 )

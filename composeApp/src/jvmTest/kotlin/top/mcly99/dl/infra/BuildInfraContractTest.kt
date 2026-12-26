@@ -66,6 +66,44 @@ class BuildInfraContractTest {
     }
 
     @Test
+    fun release_workflow_produces_intel_dmg_and_complete_notes() {
+        // P1-03：macos-latest 产出 arm64-only dmg，与用户 Intel Mac 不兼容（v1.0.9 禁止安装）；
+        // 且 tag 发版时 checkout 不带 ref、说明只靠 GitHub 自动摘要导致每轮人工补 dmg 与改说明。
+        val text = repoFile(".github/workflows/release.yml").readText()
+        val lines = text.lines()
+        val packageStart = lines.indexOfFirst { it.startsWith("  package:") }
+        val publishStart = lines.indexOfFirst { it.startsWith("  publish:") }
+        assertTrue(packageStart >= 0 && publishStart > packageStart, "缺少 package / publish job")
+        val packageBlock = lines.subList(packageStart, publishStart)
+            .filter { !it.trimStart().startsWith("#") }
+            .joinToString("\n")
+        assertTrue(packageBlock.contains("macos-15-intel"), "macOS 打包必须固定 Intel runner，产出 x86_64 dmg")
+        assertFalse(packageBlock.contains("macos-latest"),
+            "package job 不应再用 macos-latest（arm64-only）打包")
+
+        val checkoutLines = lines.mapIndexedNotNull { i, line ->
+            if (line.trimStart().startsWith("uses: actions/checkout@")) i else null
+        }
+        assertTrue(checkoutLines.size >= 3, "test/package/publish 都需要 checkout，实际 ${checkoutLines.size}")
+        checkoutLines.forEach { i ->
+            val block = lines.drop(i + 1).take(3).joinToString("\n")
+            assertTrue(block.contains("ref: \${{ inputs.tag || github.ref_name }}"),
+                "第 ${i + 1} 行的 checkout 未指定 tag ref，可能拿分支代码打指定 tag 的 Release")
+        }
+
+        assertTrue(text.contains("body_path: release-body.md"), "发布说明应来自 RELEASE_NOTES.md 模板")
+        assertFalse(text.contains("generate_release_notes:"), "不能再依赖 GitHub 自动摘要（不含中文安装说明）")
+        assertTrue(text.contains("Assert Windows and macOS installers exist"),
+            "发布前必须校验 .exe 与 .dmg 均按本次版本产出")
+
+        val notes = repoFile("RELEASE_NOTES.md").readText()
+        assertTrue(notes.contains("{{VERSION}}") && notes.contains("{{TAG}}"), "模板需保留版本占位符")
+        assertTrue(notes.contains("Windows") && notes.contains("macOS（Intel / x86_64）"),
+            "模板必须同时包含 Windows 与 macOS 安装说明")
+        assertTrue(notes.contains("Rosetta 2"), "模板需说明 Apple Silicon 的运行方式")
+    }
+
+    @Test
     fun release_workflow_never_publishes_linux_installers() {
         // P1-08：项目不提供 Linux 版本。构建脚本保留 TargetFormat.Deb（自编译能力），
         // 但官方 Release 不得收集/上传 .deb/.rpm —— 这条一旦回退，下次打 tag 就会
@@ -177,6 +215,13 @@ class BuildInfraContractTest {
         assertTrue(sh.contains("set -euo pipefail"), "打包失败不能继续打印「打包完成！」")
         assertTrue(sh.contains("REPO_ROOT=") && sh.contains("cd \"${'$'}REPO_ROOT\""),
             "必须用脚本自身位置解析路径，不依赖调用者 cwd")
+        assertTrue(sh.contains("REPO_ROOT=\"${'$'}SCRIPT_DIR\""),
+            "package-macos.sh 位于仓库根目录，REPO_ROOT 必须等于 SCRIPT_DIR，不能再退一级到家目录")
+        assertEquals(
+            repoFile("gradle.properties").parentFile.canonicalPath,
+            repoFile("package-macos.sh").parentFile.canonicalPath,
+            "package-macos.sh 与 gradle.properties 必须同处仓库根目录",
+        )
         assertTrue(sh.contains("--no-configuration-cache"))
         assertTrue(sh.contains("-t 0"), "read 必须只在交互终端执行，不能阻塞自动化")
         assertTrue(sh.contains("KTDL_NOTARIZE"), "应提供接公证脚本的入口")

@@ -6,6 +6,11 @@ name: Release
 #   - 所有 action 与 ci.yml 一样 pin 到 commit SHA；
 #   - FFmpeg / libvlc 在 CI 有网络时由 fetch-ffmpeg* 与 vlcSetup 联网获取；
 #     离线环境需预置归档或设置 KTDOWNLOAD_FFMPEG_ZIP；
+#   - macOS 打包固定 Intel runner（macos-15-intel），产出 x86_64 dmg 以兼容用户本机
+#     的 Intel Mac；此前 macos-latest 产出 arm64-only dmg，导致 v1.0.9 在线更新后被
+#     Gatekeeper 标「禁止安装」。Apple Silicon 机型通过 Rosetta 2 运行；
+#   - 发布说明由 RELEASE_NOTES.md 模板生成，统一含 Windows / macOS 安装说明与架构提示，
+#     不再依赖 GitHub 自动生成的英文摘要与每轮人工补写；
 #   - macOS 产物默认仍是 ad-hoc 签名（runner 上没有 Developer ID 证书）。真实签名 +
 #     公证需要 Apple 凭证，请在受信任的 macOS 上执行 scripts/notarize-macos.sh，
 #     本 workflow 刻意不接 Apple secrets，避免把凭证放进 CI；
@@ -46,6 +51,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
 
       - name: Set up JDK 21
         uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
@@ -64,14 +71,18 @@ jobs:
     name: package (${{ matrix.os }})
     strategy:
       fail-fast: false
+      # macOS 固定 Intel runner：macos-latest 是 arm64-only，与用户 Intel Mac 不兼容
+      # （v1.0.9 曾因此出现「禁止安装」）；Apple Silicon 通过 Rosetta 2 运行 x86_64 包。
       matrix:
-        os: [ ubuntu-latest, windows-latest, macos-latest ]
+        os: [ ubuntu-latest, windows-latest, macos-15-intel ]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
 
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
 
       - name: Set up JDK 21
         uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
@@ -128,6 +139,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
       - name: Download all installers
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -151,12 +167,42 @@ jobs:
           echo "已确认 dist/ 无 .deb/.rpm，符合不提供 Linux 版本的约定"
           ls -lh dist
 
+      - name: Assert Windows and macOS installers exist
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          # 发版门禁：Windows exe 与 macOS Intel dmg 必须同时按本次版本号产出，
+          # 避免再把只有 exe、缺 dmg 或架构不对的 draft 发出去（v1.0.10 / 1.0.11 需人工补 dmg）。
+          VERSION="${TAG#v}"
+          if ! compgen -G "dist/KtDownload-${VERSION}.exe" > /dev/null; then
+            echo "::error::缺少 Windows 安装包 dist/KtDownload-${VERSION}.exe"
+            ls -lh dist
+            exit 1
+          fi
+          if ! compgen -G "dist/KtDownload-${VERSION}.dmg" > /dev/null; then
+            echo "::error::缺少 macOS 安装包 dist/KtDownload-${VERSION}.dmg"
+            ls -lh dist
+            exit 1
+          fi
+          echo "已确认 Windows .exe 与 macOS Intel .dmg 均按 ${VERSION} 产出"
+
+      - name: Prepare release notes
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          sed -e "s|{{VERSION}}|${VERSION}|g" -e "s|{{TAG}}|${TAG}|g" \
+            RELEASE_NOTES.md > release-body.md
+          cat release-body.md
+
       - name: Create draft release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           draft: true
-          generate_release_notes: true
+          body_path: release-body.md
           files: dist/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

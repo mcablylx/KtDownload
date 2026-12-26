@@ -12,6 +12,8 @@ class AutoRetryPolicyTest {
         assertTrue(AutoRetryPolicy.isRetryableErrorMessage("HTTP 500"))
         assertTrue(AutoRetryPolicy.isRetryableErrorMessage("状态码: 429"))
         assertTrue(AutoRetryPolicy.isRetryableErrorMessage("status: 408"))
+        assertTrue(AutoRetryPolicy.isRetryableErrorMessage("Server returned HTTP response code: 503 for URL: https://example.com/file"))
+        assertTrue(AutoRetryPolicy.isRetryableErrorMessage("Server returned HTTP response code: 429 for URL: https://example.com/file"))
         assertTrue(AutoRetryPolicy.isRetryableErrorMessage("Connection reset"))
         assertTrue(AutoRetryPolicy.isRetryableErrorMessage("java.net.SocketTimeoutException: Read timed out"))
         assertTrue(AutoRetryPolicy.isRetryableErrorMessage("Broken pipe"))
@@ -38,6 +40,7 @@ class AutoRetryPolicyTest {
         assertFalse(AutoRetryPolicy.isRetryableErrorMessage("HTTP 403"))
         assertFalse(AutoRetryPolicy.isRetryableErrorMessage("HTTP 404"))
         assertFalse(AutoRetryPolicy.isRetryableErrorMessage("HTTP 416"))
+        assertFalse(AutoRetryPolicy.isRetryableErrorMessage("Server returned HTTP response code: 403 for URL: https://example.com/file"))
     }
 
     @Test

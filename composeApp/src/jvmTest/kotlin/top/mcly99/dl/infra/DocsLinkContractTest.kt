@@ -107,7 +107,24 @@ class DocsLinkContractTest {
         listOf(File(path), File("../$path"), File("../../$path"))
             .firstOrNull { it.isFile && it.length() > 0 }
 
-    private fun docsDir(): File? =
-        listOf(File("docs"), File("../docs"), File("../../docs"))
-            .firstOrNull { it.isDirectory }
+    /**
+     * 仅当历史评审文档齐全时才运行依赖这些文档的两条用例。
+     *
+     * `docs/` 被 .gitignore 忽略、不随仓库分发；维护者新建一份走查报告时若只把
+     * `docsDir != null` 当开关，会误触发对历史文档（CATCH_WEB_PLAN / IMPROVEMENTS /
+     * DISCLAIMER / PROJECT_REVIEW）的断言而让本地单测变红。
+     */
+    private fun docsDir(): File? {
+        val dir = listOf(File("docs"), File("../docs"), File("../../docs"))
+            .firstOrNull { it.isDirectory } ?: return null
+        val required = listOf(
+            "CATCH_WEB_PLAN.md",
+            "IMPROVEMENTS.md",
+            "DISCLAIMER.md",
+            "PROJECT_REVIEW_2026-11-26.md",
+        )
+        return dir.takeIf {
+            required.all { legacy -> File(dir, legacy).isFile && File(dir, legacy).length() > 0 }
+        }
+    }
 }

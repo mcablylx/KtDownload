@@ -37,7 +37,7 @@ Upgrade policy
 When bumping FFmpeg or libvlc versions, update the pinned version + SHA-256 in
 ALL of these places together:
   - scripts/fetch-ffmpeg-macos.sh  (FFMPEG_VERSION, EXPECTED_SHA256, PREBUILT_SHA256)
-  - composeApp/build.gradle.kts    (vlcBundleVersion, bundledVlcSha256)
+  - composeApp/build.gradle.kts    (vlcBundleVersion, pinnedVlcSha256)
   - this file
   - THIRD-PARTY-NOTICES.md / resources/common/*/SOURCE.txt
 

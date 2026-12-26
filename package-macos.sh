@@ -8,7 +8,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# 本脚本位于仓库根目录，REPO_ROOT 就是脚本所在目录（scripts/ 下的脚本才需要退一级）。
+REPO_ROOT="$SCRIPT_DIR"
 cd "$REPO_ROOT"
 
 GRADLEW="$REPO_ROOT/gradlew"

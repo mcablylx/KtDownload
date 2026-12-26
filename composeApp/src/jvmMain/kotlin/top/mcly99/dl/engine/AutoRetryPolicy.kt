@@ -42,7 +42,11 @@ object AutoRetryPolicy {
         if (nonRetryableWords.any { m.contains(it) }) return false
 
         // 有明确 HTTP 状态码：5xx / 408 / 425 / 429 可重试，其余 4xx 不重试
-        val statusCodes = Regex("""(?:http|状态码|status)\s*[:：]?\s*(\d{3})""", RegexOption.IGNORE_CASE)
+        // 兼容 JDK HttpURLConnection 原生文案：Server returned HTTP response code: 503 for URL: ...
+        val statusCodes = Regex(
+            """(?:http(?:\s+response\s+code)?|状态码|status)\s*[:：]?\s*(\d{3})""",
+            RegexOption.IGNORE_CASE,
+        )
             .findAll(raw)
             .mapNotNull { it.groupValues[1].toIntOrNull() }
             .toList()

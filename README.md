@@ -304,7 +304,13 @@ bash package-macos.sh
 | `lanServerEnabled` | Boolean | `true` | 是否开启网页上传服务 |
 | `lanServerPort` | Int | `8080` | 网页上传端口，修改后约 3 秒防抖重启 |
 | `speedLimit` | Long | `0` | 全局限速，字节/秒，0 表示不限速 |
-| `proxyEnabled` / `proxyHost` / `proxyPort` | Boolean / String / Int | `false` / `""` / `1080` | 下载 HTTP 代理 |
+| `proxyMode` | String | `DIRECT` | 代理模式：`DIRECT` / `SYSTEM` / `MANUAL`；旧键 `proxyEnabled=true/false` 迁移为 `MANUAL` / `DIRECT` |
+| `proxyHost` / `proxyPort` | String / Int | `""` / `1080` | 手动代理地址与端口 |
+| `http2Enabled` | Boolean | `false` | 允许 OkHttp 客户端协商 HTTP/2（仅网盘 API，下载引擎不走此路径） |
+| `multiAccountDownload` | Boolean | `false` | 实验性：多账号轮换取链下载 |
+| `multiSourceDownload` | Boolean | `false` | 实验性：单文件多源分片，依附于 `multiAccountDownload` |
+| `shutdownAfterComplete` | Boolean | `false` | 下载完成后 60 秒倒计时关机（可取消） |
+| `autoCheckUpdate` | Boolean | `true` | 启动时自动检查在线更新 |
 | `lanDiscoveryEnabled` | Boolean | `true` | UDP 设备发现开关 |
 | `lanRequireToken` | Boolean | `true` | 网页上传是否需要访问令牌 |
 | `lanRequirePairing` | Boolean | `true` | 局域网设备互发文件是否需要匹配码；旧配置缺此键时沿用 `lanRequireToken` |
@@ -329,7 +335,7 @@ bash package-macos.sh
 | --- | --- | --- | --- |
 | `9876` | UDP | 设备发现 | 广播间隔 2 秒；10 秒标记离线，30 秒移除 |
 | `9877` | TCP | 点对点文件传输 | 元数据行 `FILE|文件名|字节数` + 原始字节流 |
-| `8080`（可配置） | HTTP | 网页上传服务 | `GET /` 上传页，`POST /` multipart 上传 |
+| `8080`（可配置） | HTTP | 网页上传服务 | 开启令牌时 `GET /session?token=...` → HttpOnly Cookie → 302 到 `/`；`GET /` 上传页，`POST /` multipart 上传 |
 
 跨设备使用需在防火墙中放行上述端口。
 
@@ -378,10 +384,12 @@ KtDownload/
 ├── third-party/
 │   ├── binaries/                    # 离线打包预置归档清单（SOURCE.txt；大文件默认不被 sparse-checkout 拉取）
 │   ├── ffmpeg/                      # FFmpeg 版本与来源说明
-│   └── yunx-desktop/                # 上游 AGPL 许可与移植来源清单
+│   ├── yunx-desktop/                # 上游 AGPL 许可与移植来源清单
+│   └── gezi-downloader/             # GeZi AGPL 许可、免转存协议与下载内核策略来源清单
 ├── scripts/                         # FFmpeg 获取与打包辅助脚本
 ├── .github/workflows/               # 三平台单测 CI（ci.yml）+ tag 触发的 draft 发布流程（release.yml）
 ├── README.md                        # 本文档
+├── RELEASE_NOTES.md                 # Release 正文模板（含 Windows / macOS 安装说明）
 ├── THIRD-PARTY-NOTICES.md           # 第三方组件与许可声明
 ├── LICENSE                          # AGPL-3.0 全文
 └── NOTICE                           # 版权与上游鸣谢
