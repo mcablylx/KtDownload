@@ -188,7 +188,12 @@ class HlsDownloader(
         }
         val total = loaded.media.segments.size + (audioMedia?.segments?.size ?: 0)
         val done = AtomicInteger(0)
-        val onSegmentDone: () -> Unit = { onProgress(done.incrementAndGet(), total) }
+        // 与 byteCounter 同理：「自增 + 回调」必须整体串行，否则并发分片完成时
+        // onProgress(4, 4) 可能先于 onProgress(3, 4) 到达，UI 进度出现倒退。
+        val segmentLock = Any()
+        val onSegmentDone: () -> Unit = {
+            synchronized(segmentLock) { onProgress(done.incrementAndGet(), total) }
+        }
         // 分片并发写，累计值必须是原子量；对外只在变化时才回调，避免每个 8KB 都刷一次 UI。
         // 「自增 + 回调」必须整体串行：否则 A 线程先拿到 768、B 线程后拿到 512，
         // 但两次回调可能反过来执行，下游就会收到 768→512 的倒退曲线（v6-P1-1）

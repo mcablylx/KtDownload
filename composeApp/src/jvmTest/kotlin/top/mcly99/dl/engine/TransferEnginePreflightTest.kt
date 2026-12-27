@@ -55,11 +55,12 @@ class TransferEnginePreflightTest {
         val huge = oversizedFile()
         val dir = Files.createTempDirectory("preflight").toFile()
         try {
+            // 本地文件都用合法名字：Windows 文件系统不允许 ':' / '|'，
+            // 这些字符只出现在 remotePath（接收端路径）中，同样能触发接收端安全校验。
             val ok = File(dir, "ok.txt").apply { writeText("ok") }
-            // Unix 上合法、Windows / 接收端不接受的字符
-            val colon = File(dir, "a:b.txt").apply { writeText("x") }
-            val reserved = File(dir, "CON.txt").apply { writeText("x") }
-            val pipe = File(dir, "a|b.txt").apply { writeText("x") }
+            val colon = File(dir, "colon.txt").apply { writeText("x") }
+            val reserved = File(dir, "reserved.txt").apply { writeText("x") }
+            val pipe = File(dir, "pipe.txt").apply { writeText("x") }
 
             val result = engine.preflight(
                 listOf(
@@ -86,8 +87,7 @@ class TransferEnginePreflightTest {
         val source = Files.createTempDirectory("send-mixed").toFile()
         val receive = Files.createTempDirectory("recv-mixed").toFile()
         try {
-            File(source, "ok.txt").writeText("hello")
-            File(source, "bad:name.txt").writeText("dropped")
+            val okFile = File(source, "ok.txt").apply { writeText("hello") }
             val receiver = TransferEngine(port).apply { receiveDir = receive; start() }
             val sender = TransferEngine(port)
             try {
@@ -95,14 +95,16 @@ class TransferEnginePreflightTest {
 
                 val scan = sender.scanFolder(source)
                 assertEquals(1, scan.files.size)
-                assertEquals(listOf(SkipReason.UNSAFE_NAME), scan.skipped.map { it.reason })
+                assertTrue(scan.skipped.isEmpty())
 
                 val skipped = mutableListOf<SkippedFile>()
                 val outcome = sender.sendFilesDetailed(
-                    // 把整个文件夹交给发送入口：它内部会再做一次预检并回调被跳过的文件
+                    // 发送入口内部会再做一次预检并回调被跳过的文件（非法名只放在 remotePath 上，
+                    // 以便 Windows 上也能稳定复现接收端会拒收的远程路径）
                     listOf(
-                        OutgoingFile(File(source, "ok.txt"), "${source.name}/ok.txt"),
-                        OutgoingFile(File(source, "bad:name.txt"), "${source.name}/bad:name.txt"),
+                        OutgoingFile(okFile, "${source.name}/ok.txt"),
+                        OutgoingFile(okFile, "${source.name}/bad:name.txt"),
+                        OutgoingFile(okFile, "${source.name}/CON.txt"),
                     ),
                     NetworkDevice(id = "t", name = "t", ipAddress = "127.0.0.1", port = 0),
                     taskId = "mixed",
@@ -110,7 +112,11 @@ class TransferEnginePreflightTest {
                     onSkipped = { skipped += it },
                 )
                 assertEquals(SendOutcome.SENT, outcome)
-                assertEquals(1, skipped.size)
+                assertEquals(
+                    listOf("${source.name}/bad:name.txt", "${source.name}/CON.txt"),
+                    skipped.map { it.remotePath },
+                )
+                assertTrue(skipped.all { it.reason == SkipReason.UNSAFE_NAME })
                 val delivered = File(receive, "${source.name}/ok.txt")
                 // 接收端先原子创建 0 字节文件占位、再写入内容：要等内容真正落盘，不能只等文件出现
                 awaitUntilSuspend(TestTimeouts.MEDIUM, describe = { "ok.txt 未送达: ${delivered.takeIf { it.isFile }?.length() ?: "不存在"} bytes" }) {
