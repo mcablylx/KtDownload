@@ -110,6 +110,7 @@ class BuildInfraContractTest {
         val codeLines = text.lines().filter { !it.trimStart().startsWith("#") }
         val collect = codeLines.joinToString("\n")
         assertFalse(collect.contains("-name '*.pkg'"), "Collect installers 不应收集 .pkg（官方只分发 dmg）")
+        assertFalse(collect.contains("-name '*.msi'"), "Collect installers 不应收集 .msi（官方只分发 exe）")
         assertTrue(collect.contains("-name '*.dmg'") && collect.contains("-name '*.exe'"), "仍需收集 dmg 与 exe")
 
         assertTrue(text.contains("Verify macOS app architecture is x86_64"), "macOS 打包后必须校验 dmg 内主程序架构")

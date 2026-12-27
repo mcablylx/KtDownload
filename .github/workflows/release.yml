@@ -111,15 +111,16 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          # 只收集官方分发的格式：Windows exe/msi、macOS dmg。
-          # macOS 不收集 .pkg（L-03）：官方分发与在线更新只用 dmg；pkg 只是 jpackage 的
-          # 顺带产物，此前会被一并塞进 Release，多占约 300 MB。
+          # 只收集官方分发的格式：Windows exe、macOS dmg。
+          # macOS 不收集 .pkg、Windows 不收集 .msi（L-03）：官方分发与在线更新只用
+          # dmg / exe，pkg 与 msi 只是 jpackage 的顺带产物，此前会被一并塞进 Release，
+          # 多占约 300 MB。
           # Linux 的 TargetFormat.Deb 保留在构建脚本里（自编译能力，见 README 文末
           # 「关于 Linux 版本」），但本项目不提供 Linux 安装包 —— 不收集、不上传。
           # 目录不存在说明该平台没产出可分发安装包，给警告即可，不让 job 红。
           if [ -d composeApp/build/compose/binaries/main-release ]; then
             find composeApp/build/compose/binaries/main-release -type f \
-              \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' \) \
+              \( -name '*.exe' -o -name '*.dmg' \) \
               -exec cp -n {} dist/ \;
           else
             echo "::warning::composeApp/build/compose/binaries/main-release 不存在，本平台无可分发安装包"
