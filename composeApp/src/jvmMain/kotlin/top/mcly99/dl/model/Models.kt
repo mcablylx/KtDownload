@@ -68,6 +68,10 @@ data class UiTask(
     val completedAtEpochMs: Long? = null,
     val savePath: String,
     val error: String? = null,
+    /** 失败后正在等待自动重试：界面据此提示「稍后自动重来」，而不是让用户以为要手动点 */
+    val autoRetryPending: Boolean = false,
+    /** 已自动重试的轮数 */
+    val autoRetryRounds: Int = 0,
     val segmentDone: Int = 0,
     val segmentTotal: Int = 0,
 ) {
@@ -109,6 +113,8 @@ data class UiTransfer(
     val progress: Int,
     /** 总大小仍在统计中；为 true 时 `fileSize` 无意义（v4-P3-3） */
     val sizePreparing: Boolean = false,
+    /** 失败原因；部分文件被跳过时完成态也会带一条说明 */
+    val errorMessage: String? = null,
 ) {
     val isActive: Boolean
         get() = status == TransferStatus.WAITING || status == TransferStatus.TRANSFERRING

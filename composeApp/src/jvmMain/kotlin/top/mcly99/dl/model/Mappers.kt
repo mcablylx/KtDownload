@@ -11,7 +11,7 @@ import kotlin.math.roundToInt
  * `derivedStateOf`）负责缓存，避免在每次重组时重复执行。
  */
 
-fun DownloadTask.toUiTask(): UiTask {
+fun DownloadTask.toUiTask(autoRetryEnabled: Boolean = true): UiTask {
     // 总大小可能没取到（服务器 HEAD 403 / chunked 响应，或修复前入队的历史任务）。
     // 已完成的文件用落盘字节兜底：否则 UI 会显示「139 MB / 0 B」+ 进度 0%，
     // 明明下完了却像没下一样。
@@ -33,6 +33,10 @@ fun DownloadTask.toUiTask(): UiTask {
         completedAtEpochMs = completeTime?.atZone(ZoneId.systemDefault())?.toInstant()?.toEpochMilli(),
         savePath = savePath.toString(),
         error = errorMessage,
+        autoRetryPending = top.mcly99.dl.engine.AutoRetryPolicy.isWaitingForRetry(
+            status, autoRetryRounds, errorMessage, autoRetryEnabled,
+        ),
+        autoRetryRounds = autoRetryRounds,
         segmentDone = segmentDone,
         segmentTotal = segmentTotal,
     )
@@ -65,4 +69,5 @@ fun TransferTask.toUiTransfer(): UiTransfer = UiTransfer(
     status = status,
     progress = (progress * 100).roundToInt().coerceIn(0, 100),
     sizePreparing = sizePreparing,
+    errorMessage = errorMessage,
 )

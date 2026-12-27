@@ -35,7 +35,8 @@ object AutoRetryPolicy {
         val nonRetryableWords = listOf(
             "磁盘空间不足", "空间不足", "no space", "fat32",
             "文件大小不符", "长度与任务不一致", "字节数不符", "远端内容", "内容在下载过程中",
-            "没有下载到任何数据", "空文件", "empty",
+            // 只认「空文件 / 空响应」这类内容问题；JDK 的 `Empty reply from server` 是对端断连，必须重试（L-08）
+            "没有下载到任何数据", "空文件", "空响应", "empty file", "empty body", "empty content",
             "cookie", "重新抓取", "需要重新解析", "会话", "登录态",
             "不支持的协议", "暂不支持", "bt 任务",
         )
@@ -58,6 +59,7 @@ object AutoRetryPolicy {
         val retryableWords = listOf(
             "timeout", "timed out", "connect timed out", "read timed out",
             "connection reset", "connection refused", "connection abort", "broken pipe",
+            "empty reply from server", "empty reply", "reply code: -1",
             "socketexception", "connectexception", "sockettimeout",
             "unexpected end of file", "premature eof", "eofexception",
             "temporarily unavailable", "network is unreachable", "no route to host",
@@ -65,6 +67,26 @@ object AutoRetryPolicy {
             "连接上限重规划", "所有连接都被拒绝",
         )
         return retryableWords.any { m.contains(it) }
+    }
+
+    /**
+     * 这个失败任务现在是否在等待自动重试（引擎已安排 3 分钟后重来）。
+     *
+     * 关机控制器（M-01）与任务列表的「稍后自动重试」提示（L-07）共用这一个口径，
+     * 避免界面说「会自动重试」而引擎其实没安排。
+     *
+     * @param enabled 引擎是否开启了「失败自动重试」
+     */
+    fun isWaitingForRetry(
+        status: top.mcly99.dl.model.DownloadStatus,
+        rounds: Int,
+        message: String?,
+        enabled: Boolean,
+    ): Boolean {
+        if (!enabled) return false
+        if (status != top.mcly99.dl.model.DownloadStatus.FAILED) return false
+        if (rounds < 0 || rounds >= MAX_ROUNDS) return false
+        return isRetryableErrorMessage(message)
     }
 
     /** 失败满 [delayMs] 且未超过 [maxRounds] 时才允许自动重试。 */

@@ -260,6 +260,8 @@ fun SettingsScreen(
                 leading = { Icon(Icons.Default.Speed, contentDescription = null, tint = FlowDownColors.Primary, modifier = Modifier.size(20.dp)) },
             ) {
                 Text(k.speedTierTitle, style = MaterialTheme.typography.bodySmall, color = FlowDownColors.Foreground)
+                Spacer(Modifier.height(4.dp))
+                Text(k.speedTierDesc, style = MaterialTheme.typography.labelSmall, color = FlowDownColors.MutedForeground)
                 Spacer(Modifier.height(8.dp))
                 SettingsDropdown(
                     value = SpeedTier.normalize(settings.speedTier),

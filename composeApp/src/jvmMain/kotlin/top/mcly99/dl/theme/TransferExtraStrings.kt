@@ -33,6 +33,12 @@ data class TransferExtraStrings(
     val webPortUnknown: String,
     /** P1-09：接收服务只在可信局域网内使用，不能暴露到公网 */
     val trustedLanOnly: String,
+    /** 单个文件超过局域网传输上限（2 GB），发送被直接拒绝 */
+    val fileTooLarge: String,
+    /** 预检后没有任何可发送的文件 */
+    val nothingToSend: String,
+    /** 文件夹发送时跳过了部分文件；参数：跳过的个数 */
+    val filesSkipped: (Int) -> String,
 )
 
 fun transferExtraStrings(language: String): TransferExtraStrings =
@@ -49,6 +55,9 @@ private val zhCNTransferExtra = TransferExtraStrings(
     copiedIp = { ip -> "已复制：$ip" },
     webPortUnknown = "对方的 Web 上传未开启",
     trustedLanOnly = "仅可在可信局域网内使用；请勿把接收地址发到公网",
+    fileTooLarge = "文件超过局域网传输的单文件上限（2 GB），无法发送",
+    nothingToSend = "没有可发送的文件：文件名包含对方不支持的字符",
+    filesSkipped = { count -> "已跳过 $count 个无法发送的文件（超过 2 GB 或文件名不被支持）" },
 )
 
 private val enUSTransferExtra = TransferExtraStrings(
@@ -62,4 +71,7 @@ private val enUSTransferExtra = TransferExtraStrings(
     copiedIp = { ip -> "Copied: $ip" },
     webPortUnknown = "Web upload is off on that device",
     trustedLanOnly = "Trusted LAN only; do not share the receive address on the public internet",
+    fileTooLarge = "File exceeds the 2 GB per-file limit for LAN transfer and cannot be sent",
+    nothingToSend = "Nothing to send: the file name contains characters the other device does not accept",
+    filesSkipped = { count -> "Skipped $count file(s) that cannot be sent (over 2 GB or unsupported file name)" },
 )

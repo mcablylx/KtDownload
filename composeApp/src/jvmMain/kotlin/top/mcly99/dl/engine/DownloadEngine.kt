@@ -272,15 +272,85 @@ class DownloadEngine(
     @Volatile
     override var keepHlsSegments: Boolean = false
 
+    /**
+     * 运行中任务的连接数调节器（M-06）。
+     *
+     * 每个任务的可选连接数以前只在启动那一刻结算一次：先启动的任务不回落，
+     * 后启动的越分越少，总连接数仍可能超过网盘预算或机械盘软上限。
+     * 现在运行中的分段任务都在这里登记，任务启动 / 结束、预算或档位变化时调用
+     * [rebalanceConnections] 重算每个任务的上限，worker 在段边界按新上限收缩或由监视协程补拉。
+     */
+    private val workerBudgets = ConcurrentHashMap<String, WorkerBudget>()
+
+    /** 单个运行中任务的连接上限；[version] 每次变化自增，用于唤醒补拉 worker 的监视协程 */
+    internal class WorkerBudget(initial: Int) {
+        val limit = java.util.concurrent.atomic.AtomicInteger(initial.coerceAtLeast(1))
+        val active = java.util.concurrent.atomic.AtomicInteger(0)
+
+        @Volatile
+        var version: Int = 0
+            private set
+
+        /**
+         * 事件通道（合并发送，接收方总是处理最新事件）：正数 = 上限版本号变了，
+         * [WORKER_EXIT] = 有 worker 退出。监视协程靠它决定「补拉 worker」还是「全部退完，收工」。
+         */
+        val changes = kotlinx.coroutines.channels.Channel<Int>(kotlinx.coroutines.channels.Channel.CONFLATED)
+
+        fun adjustTo(newLimit: Int): Boolean {
+            val next = newLimit.coerceAtLeast(1)
+            if (limit.getAndSet(next) == next) return false
+            version++
+            changes.trySend(version)
+            return true
+        }
+
+        companion object {
+            const val WORKER_EXIT = -1
+        }
+    }
+
+    /**
+     * 重算所有运行中任务的连接上限（M-06）。
+     *
+     * 任务启动、结束，或速度档位 / 网盘预算 / 机械盘上限变化后调用。逐个任务按当前同网盘、
+     * 同磁盘的运行任务数重新结算：新任务加入时先启动的任务回落，任务结束后其余任务回升。
+     * 只调整登记在 [workerBudgets] 里的分段下载任务；单线程与 HLS 任务的连接数在启动时固定。
+     */
+    internal fun rebalanceConnections(reason: String) {
+        for ((id, budget) in workerBudgets) {
+            val task = getTask(id) ?: continue
+            if (!isActivelyDownloading(task.status)) continue
+            val target = effectiveThreadsFor(task)
+            if (budget.adjustTo(target)) {
+                AppLogger.info(
+                    "DownloadEngine",
+                    "连接上限调整（$reason）: ${task.fileName} → $target " +
+                        "(当前 ${budget.active.get()} 条在跑)",
+                )
+            }
+        }
+    }
+
+    /** 等待自动重试的任务定时器 */
+    private val autoRetryJobs = ConcurrentHashMap<String, Job>()
+    private val autoRetryLock = Any()
+
     /** 速度档位上限（[SpeedTier]）：单文件连接数的天花板 */
     @Volatile
     override var speedTier: Int = SpeedTier.STANDARD
-        set(value) { field = SpeedTier.normalize(value) }
+        set(value) {
+            field = SpeedTier.normalize(value)
+            rebalanceConnections("速度档位变化")
+        }
 
     /** 机械盘连接软上限（按物理磁盘聚合） */
     @Volatile
     override var hddMaxConcurrency: Int = DiskConnBudget.DEFAULT_HDD_CAP
-        set(value) { field = DiskConnBudget.normalizeHddCap(value) }
+        set(value) {
+            field = DiskConnBudget.normalizeHddCap(value)
+            rebalanceConnections("机械盘上限变化")
+        }
 
     /** 失败任务是否延迟自动重试（连接类失败等 [autoRetryDelayMs] 后最多 2 轮） */
     @Volatile
@@ -293,14 +363,12 @@ class DownloadEngine(
     /** 四家网盘各自的连接预算；未显式设置时取 [PanConnBudget.defaultBudget] */
     private val panBudgets = ConcurrentHashMap<Int, Int>()
 
-    /** 等待自动重试的任务定时器 */
-    private val autoRetryJobs = ConcurrentHashMap<String, Job>()
-    private val autoRetryLock = Any()
 
     override fun setPanConnectionBudget(panKind: Int, budget: Int) {
         val pan = PanConnBudget.normalizePan(panKind)
         if (pan == PanConnBudget.PAN_NONE) return
         panBudgets[pan] = PanConnBudget.normalizeBudget(budget, pan)
+        rebalanceConnections("网盘预算变化")
     }
 
     override fun panConnectionBudget(panKind: Int): Int {
@@ -346,10 +414,26 @@ class DownloadEngine(
     }
 
     /**
+     * 供单测模拟「任务正在分段下载」：把任务置为下载中并登记连接上限，不发起任何网络请求。
+     * 生产代码不会调用；真实任务在 [downloadSegments] 里登记。
+     */
+    internal fun simulateRunningForTest(taskId: String, initialLimit: Int): WorkerBudget {
+        updateTask(taskId, event = DownloadEvent.START)
+        return WorkerBudget(initialLimit).also { workerBudgets[taskId] = it }
+    }
+
+    /** 供单测结束模拟：置为已完成并注销登记 */
+    internal fun finishSimulatedForTest(taskId: String) {
+        updateTask(taskId, event = DownloadEvent.COMPLETE)
+        workerBudgets.remove(taskId)
+    }
+
+    /**
      * 任务实际可用的单文件连接数。
      *
      * 依次夹取：用户线程数 → 速度档位天花板 → 同网盘任务均分预算 → 同物理盘任务聚合软上限。
-     * 只往下夹、不抬高用户设置的小值；预算/档位变化后新起的任务立即按新值执行。
+     * 只往下夹、不抬高用户设置的小值；预算/档位变化或同网盘、同磁盘任务增减后，
+     * 运行中的分段任务会经 [rebalanceConnections] 按新值调整。
      */
     internal fun effectiveThreadsFor(task: DownloadTask): Int {
         val raw = task.threads.coerceIn(1, AppConstants.MAX_THREADS)
@@ -806,7 +890,17 @@ class DownloadEngine(
             task.savePath.parent?.toFile()?.mkdirs()
             // 档位天花板 / 网盘预算 / 机械盘同盘聚合在此一次性结算
             val connectionLimit = effectiveThreadsFor(task)
+            // 新任务加入后，同网盘 / 同磁盘上先启动的任务要按新的任务数回落连接（M-06）
+            rebalanceConnections("任务启动")
             if (task.type == TaskType.M3u8) {
+                // L-01：HLS 以前在这里提前分流，绕过了下面的空间预检；分片要全部落盘后才能合成，
+                // 磁盘将满时会先下满一堆分片再报写入失败。
+                val hlsSpaceIssue = hlsDiskSpaceIssue(task)
+                if (hlsSpaceIssue != null) {
+                    AppLogger.warn("DownloadEngine", "拒绝开始 HLS 下载：$hlsSpaceIssue（${task.fileName}）")
+                    updateTask(taskId, event = DownloadEvent.FAIL, errorMessage = hlsSpaceIssue, speed = 0L)
+                    return
+                }
                 downloadHls(taskId, task, connectionLimit)
                 return
             }
@@ -907,6 +1001,9 @@ class DownloadEngine(
         } finally {
             taskConnections.remove(taskId)
             taskFiles.remove(taskId)?.forEach { closeQuietly(it, "DownloadEngine") }
+            // 本任务让出了它在网盘预算 / 磁盘软上限里的份额，其余运行中的任务可以回升（M-06）。
+            // 此时本任务状态已不是下载中，不会被算进「运行任务数」。
+            rebalanceConnections("任务结束")
             // 只有真正结束时才移出 activeJobs 并补位；暂停/取消已在外部移除
             if (selfJob != null && activeJobs[taskId] == selfJob) {
                 activeJobs.remove(taskId)
@@ -922,6 +1019,35 @@ class DownloadEngine(
      * 没有可用 ffmpeg 且快路径不适用时，按计划降级为「完成（附警告）」，分片保留在
      * `{name}.hls` 目录，用户可手动转换；ffmpeg 存在但失败/超时则按失败处理，分片同样保留。
      */
+    /** HLS 总大小未知时，至少要求这么多可用空间：分片 + 合成产物的最低余量 */
+    private val HLS_MIN_FREE_BYTES = 64L * 1024 * 1024
+
+    /**
+     * HLS 下载前的空间预检（L-01）。
+     *
+     * 任务总大小已知（上次运行记录过）时按 [DiskSpaceGuard.check] 精确检查；未知时无法预知分片总量，
+     * 只要求至少留出 [HLS_MIN_FREE_BYTES]：剩余空间比这还少的卷，分片下到一半必然写失败，
+     * 提前拦住比让用户等到一半再看到错误好。
+     *
+     * @return 面向用户的失败原因；null 表示可以继续
+     */
+    internal fun hlsDiskSpaceIssue(task: DownloadTask): String? {
+        val target = task.savePath.toFile()
+        val known = task.totalSize.takeIf { it > 0L }
+        if (known != null) return DiskSpaceGuard.check(target, known, alreadyOnDisk = 0L)
+        val usable = runCatching { target.parentFile?.usableSpace ?: target.usableSpace }.getOrDefault(-1L)
+        if (usable in 1 until HLS_MIN_FREE_BYTES) {
+            return "磁盘空间不足：HLS 下载至少需要 ${formatBytesForMessage(HLS_MIN_FREE_BYTES)} 可用空间" +
+                "（当前 ${formatBytesForMessage(usable)}）"
+        }
+        return null
+    }
+
+    private fun formatBytesForMessage(bytes: Long): String {
+        val mb = bytes / (1024 * 1024)
+        return if (mb >= 1024) "${mb / 1024} GB" else "$mb MB"
+    }
+
     private suspend fun downloadHls(taskId: String, task: DownloadTask, concurrency: Int) {
         val output = task.savePath.toFile()
         val segmentDir = hlsSegmentDir(output)
@@ -1825,8 +1951,13 @@ class DownloadEngine(
      * 两层结构：
      * - **外层按主机上限重规划**（E 项）：服务器只允许 2 条连接时，多余的 worker 被拒后
      *   自行退出、段回池，外层用学到的上限重新拉起更少的 worker，任务继续跑而不是整任务报错。
-     * - **worker 数 = min(线程数, 学到的主机上限, 剩余段数)**：线程数是用户意图，
+     * - **worker 数 = min(连接上限, 学到的主机上限, 剩余段数)**：连接上限是预算，
      *   主机上限是服务端事实，段数是工作量。
+     *
+     * 连接上限在运行中可变（M-06）：本任务登记到 [workerBudgets]，[rebalanceConnections] 会在
+     * 同网盘 / 同磁盘的其它任务启动或结束时改写它。
+     * - **收缩**：worker 每下完一段、领下一段之前检查，超过上限就自行退出（不打断正在传的段）；
+     * - **扩张**：监视协程发现上限提高时补拉 worker，不必等整个池子跑完一轮。
      */
     private suspend fun downloadSegments(
         taskId: String,
@@ -1839,6 +1970,9 @@ class DownloadEngine(
         threads: Int,
     ) {
         val host = hostKeyOf(sources.first().first)
+        // M-06：连接上限在运行中可变，登记后由 rebalanceConnections 改写
+        val budget = WorkerBudget(threads)
+        workerBudgets[taskId] = budget
         // 整条链路一个采样器：各连接各算各的会得到 N 个互不相干的瞬时值
         val linkSampler = ByteRateSampler()
         val bestConnectionRate = AtomicLong(0L)
@@ -1882,14 +2016,35 @@ class DownloadEngine(
             persistSnapshot()
         }
 
+        /** 因预算收缩而退出的 worker 数（每轮重置） */
+        val shrinkExits = AtomicInteger(0)
+
+        /** 此刻应当并行的 worker 数：预算上限、主机上限、剩余段数三者取小，至少 1 */
+        fun plannedWorkers(): Int =
+            minOf(budget.limit.get(), hostCaps.capFor(host) ?: budget.limit.get(), table.pendingCount)
+                .coerceAtLeast(1)
+
+        val nextWorkerId = AtomicInteger(0)
+
         suspend fun runWorkerPool(workerCount: Int) {
             coroutineScope {
-                repeat(workerCount) { workerId ->
+                suspend fun launchWorker() {
+                    val workerId = nextWorkerId.incrementAndGet()
                     launch {
                         activeWorkers.incrementAndGet()
                         try {
                             var lastEnd = -1L
                             while (true) {
+                                // M-06：预算收缩后，多出来的 worker 在段边界自行退出。
+                                // 不打断正在传的段，也不让段表丢进度（下完的那段已经 release）。
+                                if (activeWorkers.get() > budget.limit.get()) {
+                                    AppLogger.debug(
+                                        "DownloadEngine",
+                                        "连接上限降为 ${budget.limit.get()}，本 worker 退出（当前 ${activeWorkers.get()}）",
+                                    )
+                                    shrinkExits.incrementAndGet()
+                                    break
+                                }
                                 val segment = table.claim(workerId, lastEnd) ?: break
                                 try {
                                     downloadSegment(
@@ -1928,6 +2083,35 @@ class DownloadEngine(
                             }
                         } finally {
                             activeWorkers.decrementAndGet()
+                            // 通知监视协程：它据此判断是否所有 worker 都已退出并结束等待
+                            budget.changes.trySend(WorkerBudget.WORKER_EXIT)
+                        }
+                    }
+                }
+
+                // 本轮应起的 worker 数：外层给的与此刻预算取大，覆盖「外层算完到进入这里之间」上限又变了的情况
+                repeat(maxOf(workerCount, plannedWorkers())) { launchWorker() }
+
+                // 监视协程：上限提高时补拉 worker。上限降低不需要它 —— 多出来的 worker 在段边界自行退出。
+                // 它本身是 coroutineScope 的子协程：**必须在所有 worker 退出后结束**，否则整个池子
+                // 永远不返回、任务停在「下载中」直到超时。
+                launch {
+                    var seen = budget.version
+                    while (isActive) {
+                        val event = budget.changes.receiveCatching().getOrNull() ?: break
+                        if (event == WorkerBudget.WORKER_EXIT) {
+                            if (activeWorkers.get() == 0) break
+                            continue
+                        }
+                        if (event == seen) continue
+                        seen = event
+                        val extra = plannedWorkers() - activeWorkers.get()
+                        if (extra > 0) {
+                            AppLogger.info(
+                                "DownloadEngine",
+                                "连接上限升为 ${budget.limit.get()}，补拉 $extra 条连接（当前 ${activeWorkers.get()}）",
+                            )
+                            repeat(extra) { launchWorker() }
                         }
                     }
                 }
@@ -1938,7 +2122,7 @@ class DownloadEngine(
             var replans = 0
             while (!table.isComplete()) {
                 val cap = hostCaps.capFor(host)
-                val planned = minOf(threads, cap ?: threads, table.pendingCount).coerceAtLeast(1)
+                val planned = plannedWorkers()
                 if (replans > 0) {
                     AppLogger.info(
                         "DownloadEngine",
@@ -1946,6 +2130,8 @@ class DownloadEngine(
                     )
                 }
                 val before = table.totalDone()
+                val budgetVersion = budget.version
+                shrinkExits.set(0)
                 runWorkerPool(planned)
                 if (table.isComplete()) break
 
@@ -1955,6 +2141,12 @@ class DownloadEngine(
                 //    这一轮本来就下不了任何东西，缩容后的下一轮才是真正能跑的那轮。
                 val learnedNow = hostCaps.capFor(host)
                 val capShrank = learnedNow != null && learnedNow < planned
+                // M-06：预算在运行中被调低，worker 在段边界退出也会结束一轮；
+                // 这是预算变化而不是「所有连接都被拒」，按新上限重新拉起即可，不计入重规划次数。
+                if (shrinkExits.get() > 0 || budget.version != budgetVersion) {
+                    if (!table.isComplete()) continue
+                    break
+                }
                 if (table.totalDone() > before || capShrank) {
                     if (++replans > SegmentTuning.MAX_CONNECTION_REPLANS) {
                         throw IllegalStateException(
@@ -1969,6 +2161,8 @@ class DownloadEngine(
                 )
             }
         } finally {
+            workerBudgets.remove(taskId, budget)
+            budget.changes.close()
             // 暂停/取消/失败时也必须落一次：旧实现靠 persistChunkOffset 保证「每次暂停不丢进度」，
             // 只靠周期性快照的话，暂停前那几百毫秒就白下了 —— 续传要从更早的位置重来。
             // 这里先 force 再写，保证快照里的游标不会领先于真正落盘的字节。

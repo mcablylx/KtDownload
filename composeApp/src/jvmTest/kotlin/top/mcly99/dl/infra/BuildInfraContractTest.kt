@@ -104,6 +104,42 @@ class BuildInfraContractTest {
     }
 
     @Test
+    fun release_workflow_checks_dmg_architecture_and_skips_pkg() {
+        // L-03：只检查「dmg 存在」挡不住架构错误；pkg 只是 jpackage 的顺带产物，不应进 Release。
+        val text = repoFile(".github/workflows/release.yml").readText()
+        val codeLines = text.lines().filter { !it.trimStart().startsWith("#") }
+        val collect = codeLines.joinToString("\n")
+        assertFalse(collect.contains("-name '*.pkg'"), "Collect installers 不应收集 .pkg（官方只分发 dmg）")
+        assertTrue(collect.contains("-name '*.dmg'") && collect.contains("-name '*.exe'"), "仍需收集 dmg 与 exe")
+
+        assertTrue(text.contains("Verify macOS app architecture is x86_64"), "macOS 打包后必须校验 dmg 内主程序架构")
+        assertTrue(text.contains("lipo -archs"), "架构校验应读取实际的 Mach-O 架构列表")
+        val verifyIndex = text.lines().indexOfFirst { it.contains("Verify macOS app architecture is x86_64") }
+        val uploadIndex = text.lines().indexOfFirst { it.contains("name: Upload installers") }
+        assertTrue(verifyIndex in 0 until uploadIndex, "架构校验必须发生在上传产物之前")
+
+        // 发版说明模板不能写死某个历史版本的升级提示，否则会出现在之后每个版本的说明里
+        val notes = repoFile("RELEASE_NOTES.md").readText()
+        assertFalse(Regex("""从\s*\d+\.\d+\.\d+\s*/\s*\d+\.\d+\.\d+\s*升级""").containsMatchIn(notes),
+            "RELEASE_NOTES.md 不应写死历史版本的升级提示")
+    }
+
+    @Test
+    fun integration_workflow_runs_real_smoke_suites_and_fails_when_they_are_skipped() {
+        // L-12：CDP / JCEF / VLC / ffmpeg 的真实链路以前完全没有 CI 入口。
+        val text = repoFile(".github/workflows/integration.yml").readText()
+        assertTrue(text.contains(":composeApp:integrationTest"), "必须调用 integrationTest 任务")
+        assertTrue(text.contains("KTDL_RUN_INTEGRATION: \"1\""), "必须显式开启 integrationTest")
+        assertTrue(text.contains("workflow_dispatch"), "集成冒烟手动触发，不挂在普通 push 上")
+        assertTrue(text.contains("Assert enabled suites actually ran"),
+            "被启用的链路若被 Assume 跳过必须让 job 失败，避免把「0 失败」误读为「已覆盖」")
+        listOf("KTDL_CDP_SMOKE", "KTDL_VLC_SMOKE", "MCLY_JCEF_SMOKE").forEach { env ->
+            assertTrue(text.contains(env), "集成工作流应能控制 $env")
+        }
+        assertTrue(text.contains("--no-configuration-cache"), "与 ci.yml 一致，必须关闭 configuration cache")
+    }
+
+    @Test
     fun release_workflow_never_publishes_linux_installers() {
         // P1-08：项目不提供 Linux 版本。构建脚本保留 TargetFormat.Deb（自编译能力），
         // 但官方 Release 不得收集/上传 .deb/.rpm —— 这条一旦回退，下次打 tag 就会

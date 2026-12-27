@@ -26,6 +26,7 @@ import top.mcly99.dl.data.network.UpdateChecker
 import top.mcly99.dl.data.network.UpdateDownloader
 import top.mcly99.dl.data.network.UpdateInfo
 import top.mcly99.dl.data.network.UpdateInstaller
+import top.mcly99.dl.engine.AutoRetryPolicy
 import top.mcly99.dl.engine.PanConnBudget
 import top.mcly99.dl.engine.extractFileName
 import top.mcly99.dl.engine.resolveProxy
@@ -41,6 +42,7 @@ import top.mcly99.dl.engine.web.browser.BrowserCapture
 import top.mcly99.dl.engine.web.downloadFileNameFor
 import top.mcly99.dl.model.AppSettings
 import top.mcly99.dl.model.BatchActionsEnabled
+import top.mcly99.dl.model.DownloadTask
 import top.mcly99.dl.model.DownloadStatus
 import top.mcly99.dl.model.batchActionsEnabled
 import top.mcly99.dl.model.UiDevice
@@ -281,7 +283,7 @@ class AppViewModel {
     // ---- UI 模型缓存：只在引擎列表变化时重建，不在每次重组时 map ----
 
     val uiTasks: List<UiTask> by derivedStateOf {
-        downloads.tasks.map { it.toUiTask() }
+        downloads.tasks.map { it.toUiTask(autoRetryEnabled = downloads.autoRetryEnabled) }
     }
 
     val uiDevices: List<UiDevice> by derivedStateOf {
@@ -468,7 +470,13 @@ class AppViewModel {
             snapshotFlow { settings.shutdownAfterComplete to downloads.tasks }
                 .collect { (enabled, tasks) ->
                     shutdownAfterComplete.applyEnabled(enabled)
-                    shutdownAfterComplete.onTasksChanged(tasks)
+                    // 引擎实际会不会重试由它决定：关闭自动重试后，失败任务不再算「进行中」（M-01）
+                    val pending: (DownloadTask) -> Boolean = { t ->
+                        AutoRetryPolicy.isWaitingForRetry(
+                            t.status, t.autoRetryRounds, t.errorMessage, downloads.autoRetryEnabled,
+                        )
+                    }
+                    shutdownAfterComplete.onTasksChanged(tasks, pending)
                 }
         }
     }
@@ -744,15 +752,37 @@ class AppViewModel {
     /** 单飞：连点「检查更新」或启动静默检查并发时，后一次先取消前一次，避免结果互相覆盖（P1-6） */
     private var updateCheckJob: kotlinx.coroutines.Job? = null
 
+    /** 最近一次检查的结局，供静默检查的调度决定「退避重试」还是「转为定期」（M-05） */
+    private enum class UpdateCheckOutcome { FOUND, UP_TO_DATE, FAILED }
+
+    @Volatile
+    private var lastUpdateCheckOutcome: UpdateCheckOutcome = UpdateCheckOutcome.FAILED
+
+    /** 启动后常驻的静默检查循环；应用退出时随 [scope] 一起取消 */
+    private var autoUpdateCheckJob: Job? = null
+
+    private val updateCheckSchedule = UpdateCheckSchedule()
+
     fun checkForUpdate(silent: Boolean = false) {
         if (updateDownloading) return
         updateCheckJob?.cancel()
-        updateCheckJob = scope.launch {
+        updateCheckJob = launchUpdateCheck(silent)
+    }
+
+    /** 发起一次检查；调用方可通过 [join] 等待结果，再读 [lastUpdateCheckOutcome] */
+    private fun launchUpdateCheck(silent: Boolean): Job {
+        lastUpdateCheckOutcome = UpdateCheckOutcome.FAILED
+        return scope.launch {
             if (!silent) showUpdateStatus(UpdateStatus.CHECKING)
-            val info = runCatching { updateChecker.check(APP_VERSION) }
+            val result = runCatching { updateChecker.check(APP_VERSION) }
                 .onFailure { AppLogger.warn("Update", "检查更新失败: ${it.message}", it) }
-                .getOrNull()
             if (!isActive) return@launch // 已被更新的检查取代，不要写回状态
+            val info = result.getOrNull()
+            lastUpdateCheckOutcome = when {
+                result.isFailure -> UpdateCheckOutcome.FAILED
+                info != null -> UpdateCheckOutcome.FOUND
+                else -> UpdateCheckOutcome.UP_TO_DATE
+            }
             if (info != null) {
                 updateInfo = info
                 updateAvailable = true
@@ -831,12 +861,42 @@ class AppViewModel {
         }
     }
 
-    /** 启动时调用：尊重设置开关，延迟几秒后台静默检查。 */
+    /**
+     * 启动时调用。
+     *
+     * - 清理更新目录里的历史安装包（M-02），与是否开启自动检查无关；
+     * - 尊重设置开关，延迟几秒做后台静默检查；失败按退避重试，成功后定期再查（M-05）。
+     */
     fun startAutoUpdateCheckIfEnabled() {
-        if (!settings.autoCheckUpdate) return
-        scope.launch {
-            delay(AppConstants.UPDATE_CHECK_STARTUP_DELAY_MS)
-            checkForUpdate(silent = true)
+        scope.launch(Dispatchers.IO) { updateDownloader.cleanupStaleInstallers() }
+        autoUpdateCheckJob?.cancel()
+        autoUpdateCheckJob = scope.launch {
+            delay(updateCheckSchedule.firstDelayMs())
+            while (isActive) {
+                // 用户中途关掉了开关：停掉，不再后台发请求
+                if (!settings.autoCheckUpdate) return@launch
+                val (succeeded, found) = silentCheckOnce()
+                if (!isActive) return@launch
+                val waitMs = updateCheckSchedule.nextDelayMs(succeeded, found) ?: return@launch
+                delay(waitMs)
+            }
+        }
+    }
+
+    /**
+     * 做一次静默检查并等结果。
+     *
+     * 用户刚手动点过「检查更新」且还没返回时直接复用那次的结果，不重复发请求。
+     */
+    private suspend fun silentCheckOnce(): Pair<Boolean, Boolean> {
+        if (updateDownloading) return true to false
+        val job = launchUpdateCheck(silent = true)
+        updateCheckJob = job
+        job.join()
+        return when (lastUpdateCheckOutcome) {
+            UpdateCheckOutcome.FOUND -> true to true
+            UpdateCheckOutcome.UP_TO_DATE -> true to false
+            UpdateCheckOutcome.FAILED -> false to false
         }
     }
 

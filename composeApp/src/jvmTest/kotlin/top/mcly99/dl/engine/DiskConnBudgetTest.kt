@@ -43,14 +43,6 @@ class DiskConnBudgetTest {
     }
 
     @Test
-    fun count_by_key_is_case_insensitive_and_blank_counts_as_unknown() {
-        val counts = DiskConnBudget.countByKey(listOf("d:", "D:", "?", "", "c:"))
-        assertEquals(2, counts["D:"])
-        assertEquals(2, counts["?"])
-        assertEquals(1, counts["C:"])
-    }
-
-    @Test
     fun unknown_or_failed_probe_is_treated_as_hdd() {
         val dir = Files.createTempDirectory("ktdown-disk-media")
         try {

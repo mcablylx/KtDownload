@@ -4,6 +4,7 @@ import top.mcly99.dl.utils.AppConstants
 import top.mcly99.dl.utils.AppLogger
 import top.mcly99.dl.utils.HostPlatform
 import java.awt.Desktop
+import java.io.IOException
 import java.nio.file.Path
 import java.util.Base64
 
@@ -60,10 +61,12 @@ object UpdateInstaller {
                     // 等待进程已经就位，本进程可以立刻退出；安装器会在 PID 消失后启动
                     onExit()
                 } else {
-                    // 退路：等待进程起不来（没有 PowerShell 等），退回旧顺序
-                    AppLogger.warn("Update", "无法安排延迟启动，退回立即启动安装器")
-                    ProcessBuilder(installer).start()
-                    AppLogger.info("Update", "已启动安装器: ${file.fileName}")
+                    // 退路（L-09）：PowerShell 起不来时，不能直接运行安装器 ——
+                    // 按机器安装需要管理员权限，asInvoker 的直接启动写不了 Program Files，
+                    // 表现是「应用退出了、什么都没装上」。这里改为让用户在资源管理器里
+                    // 右键「以管理员身份运行」，并明确告知是哪个文件。
+                    AppLogger.warn("Update", "无法安排延迟启动，请在资源管理器中手动以管理员身份运行安装器: $installer")
+                    revealInExplorer(installer)
                     Thread {
                         Thread.sleep(800)
                         onExit()
@@ -81,6 +84,20 @@ object UpdateInstaller {
     }.getOrDefault(false)
 
     /**
+     * 在资源管理器里定位安装包（选中但不运行），让用户右键「以管理员身份运行」。
+     * 这是没有 PowerShell 可用时的提权退路：`explorer /select` 走的是普通用户权限，
+     * 本身不触发 UAC，所以不会在这里把安装器以低权限跑起来。
+     */
+    internal fun revealInExplorer(installerPath: String) {
+        runCatching {
+            // 路径用引号包住：安装目录里带空格时 explorer /select 才能正确选中
+            ProcessBuilder("explorer.exe", "/select,\"$installerPath\"").start()
+        }.onFailure { e ->
+            AppLogger.warn("Update", "打开资源管理器定位安装包失败: ${e.message}", e)
+        }
+    }
+
+    /**
      * 起一个独立进程：等 [pid] 消失后再启动安装器。
      *
      * @return 是否成功拉起等待进程。失败时调用方应退回「立即启动安装器」的旧顺序。
@@ -92,18 +109,29 @@ object UpdateInstaller {
         )
         // -EncodedCommand 走 Base64(UTF-16LE)，彻底绕开命令行引号转义问题 ——
         // 安装路径里带空格、单引号都不会把脚本拆坏。
-        ProcessBuilder(
-            "powershell",
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle", "Hidden",
-            "-EncodedCommand", encoded,
-        )
-            .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-            .redirectError(ProcessBuilder.Redirect.DISCARD)
-            .start()
-        AppLogger.info("Update", "已安排安装器在本进程退出后启动: $fileName (pid=$pid)")
-        true
+        // Windows 自带的是 powershell.exe；个别精简系统 / 只装了 PowerShell 7 的机器只有 pwsh，
+        // 两者都能跑同一段脚本，按顺序尝试（L-09）。
+        var lastError: Exception? = null
+        for (shell in listOf("powershell", "pwsh")) {
+            try {
+                ProcessBuilder(
+                    shell,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle", "Hidden",
+                    "-EncodedCommand", encoded,
+                )
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                    .start()
+                AppLogger.info("Update", "已安排安装器在本进程退出后启动: $fileName (pid=$pid, via $shell)")
+                return true
+            } catch (e: IOException) {
+                // 这个可执行文件不存在，换下一个；其它异常照旧向外抛
+                lastError = e
+            }
+        }
+        throw lastError ?: IllegalStateException("没有可用的 PowerShell")
     } catch (e: Exception) {
         AppLogger.warn("Update", "拉起延迟启动进程失败: ${e.message}", e)
         false

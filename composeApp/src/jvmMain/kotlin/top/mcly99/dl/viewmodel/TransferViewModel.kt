@@ -3,7 +3,10 @@ package top.mcly99.dl.viewmodel
 import androidx.compose.runtime.*
 import kotlinx.coroutines.*
 import top.mcly99.dl.engine.TransferEngine
+import top.mcly99.dl.theme.TransferExtraStrings
+import top.mcly99.dl.theme.transferExtraStrings
 import top.mcly99.dl.engine.SendOutcome
+import top.mcly99.dl.engine.SkippedFile
 import top.mcly99.dl.engine.WebPortOutcome
 import top.mcly99.dl.engine.WebUploadServer
 import top.mcly99.dl.model.NetworkDevice
@@ -329,6 +332,10 @@ class TransferViewModel {
         }
     }
 
+    /** 发送结果文案（超限 / 无可发送文件 / 跳过了几个），按当前界面语言取 */
+    private val transferOutcomeStrings: TransferExtraStrings
+        get() = transferExtraStrings(languageStrings.language)
+
     private fun refreshDevices() {
         scope.launch {
             while (isActive) {
@@ -361,15 +368,20 @@ class TransferViewModel {
         val folder = File(path)
         // 枚举目录必须在 IO 线程完成（大目录要数秒），所以任务先以「统计中」入列表；
         // sizePreparing 让 UI 显示「正在统计文件…」而不是误报「0 B / 0 B」（v4-P3-3）。
-        startTransfer(targetDevice, folder.name, 0L, sizePreparing = true) { taskId, onProgress ->
-            val files = engine.collectFolderFiles(folder)
+        // M-03：预检跳过的文件（超过 2 GB 或文件名不被对方支持）要在任务卡片上说明
+        val skipped = java.util.concurrent.CopyOnWriteArrayList<SkippedFile>()
+        startTransfer(targetDevice, folder.name, 0L, sizePreparing = true, skipped = { skipped.toList() }) { taskId, onProgress ->
+            val files = engine.scanFolder(folder).files
             val totalSize = files.sumOf { f -> f.file.length() }
             // 回填大小并同时清掉统计标记：这两个字段必须在同一次 updateTask 里改，
             // 否则会出现「已知大小但仍显示统计中」的中间帧。
             withContext(Dispatchers.Main) {
                 updateTask(taskId) { it.copy(fileSize = totalSize, sizePreparing = false) }
             }
-            engine.sendFilesDetailed(files, targetDevice, taskId, pairingCode, onProgress)
+            engine.sendFilesDetailed(
+                files, targetDevice, taskId, pairingCode, onProgress,
+                onSkipped = { skipped += it },
+            )
         }
     }
 
@@ -378,6 +390,8 @@ class TransferViewModel {
         fileName: String,
         fileSize: Long,
         sizePreparing: Boolean = false,
+        /** 预检时被跳过的文件，发送结束后在任务上说明（M-03） */
+        skipped: () -> List<SkippedFile> = { emptyList() },
         sender: suspend (taskId: String, onProgress: (Float, Long, Long) -> Unit) -> SendOutcome,
     ) {
         val task = TransferTask(
@@ -423,7 +437,9 @@ class TransferViewModel {
                                 status = TransferStatus.COMPLETED,
                                 progress = 1f,
                                 speed = 0L,
-                                errorMessage = null,
+                                errorMessage = skipped()
+                                    .takeIf { it.isNotEmpty() }
+                                    ?.let { transferOutcomeStrings.filesSkipped(it.size) },
                             )
                             SendOutcome.CANCELLED -> cur.copy(
                                 status = TransferStatus.CANCELLED,
@@ -443,6 +459,16 @@ class TransferViewModel {
                                 status = TransferStatus.FAILED,
                                 speed = 0L,
                                 errorMessage = languageStrings.transferFailedOrCancelled,
+                            )
+                            SendOutcome.FILE_TOO_LARGE -> cur.copy(
+                                status = TransferStatus.FAILED,
+                                speed = 0L,
+                                errorMessage = transferOutcomeStrings.fileTooLarge,
+                            )
+                            SendOutcome.NOTHING_TO_SEND -> cur.copy(
+                                status = TransferStatus.FAILED,
+                                speed = 0L,
+                                errorMessage = transferOutcomeStrings.nothingToSend,
                             )
                         }
                     }

@@ -36,6 +36,16 @@ class AutoRetryPolicyTest {
     }
 
     @Test
+    fun empty_reply_from_the_server_is_a_connection_failure_and_must_retry() {
+        // L-08：JDK 原生文案 `Empty reply from server` 是对端断连，以前被 `empty` 关键词误判为不可重试
+        assertTrue(AutoRetryPolicy.isRetryableErrorMessage("java.io.IOException: Empty reply from server"))
+        assertTrue(AutoRetryPolicy.isRetryableErrorMessage("Empty reply from server"))
+        // 真正的「空文件 / 空响应」仍然不重试
+        assertFalse(AutoRetryPolicy.isRetryableErrorMessage("empty file: 远端返回 0 字节"))
+        assertFalse(AutoRetryPolicy.isRetryableErrorMessage("服务器返回空响应"))
+    }
+
+    @Test
     fun explicit_4xx_status_codes_are_not_retryable() {
         assertFalse(AutoRetryPolicy.isRetryableErrorMessage("HTTP 403"))
         assertFalse(AutoRetryPolicy.isRetryableErrorMessage("HTTP 404"))

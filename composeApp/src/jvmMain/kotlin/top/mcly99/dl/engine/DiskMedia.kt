@@ -4,6 +4,7 @@ import top.mcly99.dl.utils.AppLogger
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 /** 物理磁盘介质类型。 */
@@ -58,7 +59,11 @@ object DiskMedia {
             val store = runCatching { Files.getFileStore(existing) }.getOrNull()
             val name = store?.name()?.trim().orEmpty()
             if (name.isNotEmpty()) {
-                // macOS/Linux 的 FileStore.name 可能是设备路径；补上挂载根避免同设备多卷误合并
+                // FileStore.name 通常是设备路径（/dev/disk1s5）。键里带上文件系统根，是为了和
+                // Windows 分支一样带一个「盘符」语义，并保证未命中缓存时格式稳定；
+                // 它**不是**挂载点：macOS 上不同卷的设备名本就不同，不会误合并；
+                // Linux 的 bind mount（同一设备挂到多处）会被视为同一块盘，对「按物理盘
+                // 限制机械盘并发」来说这正是期望结果。
                 val root = existing.root?.toString() ?: "/"
                 "$name|$root"
             } else {
@@ -118,16 +123,34 @@ object DiskMedia {
         if (device.startsWith("/dev/")) targets.add(device)
         val existing = existingPath(path).toString()
         val dfMount = runCommand(listOf("df", "-P", existing))
-            ?.lineSequence()
-            ?.drop(1)
-            ?.map { it.trim() }
-            ?.firstOrNull { it.isNotEmpty() }
-            ?.split(Regex("""\s+"""))
-            ?.lastOrNull()
-            ?.takeIf { it.startsWith("/") }
+            ?.let { parseDf(it) }
+            ?.mountPoint
         if (dfMount != null) targets.add(dfMount)
         targets.add(existing)
         return targets.toList()
+    }
+
+    /** `df -P` 一行解析结果；设备与挂载点分开取，挂载点含空格（外接盘名为 `My Drive`）也不会错位 */
+    internal data class DfRow(val device: String, val mountPoint: String)
+
+    // 前五列是 POSIX 标准；macOS 的 `-P` 还会多出 iused / ifree / %iused 三列，一并兼容
+    private val DF_LINE = Regex("""^(\S+)\s+\d+\s+\d+\s+\d+\s+\d+%(?:\s+\d+\s+\d+\s+\d+%)?\s+(.+?)\s*$""")
+
+    /**
+     * 解析 `df -P` 输出的第一行数据。
+     *
+     * 旧实现按空白切分再取最后一段当挂载点：挂载点带空格时只会取到最后一个单词，
+     * 这个候选在 `diskutil info` 里必然失败。POSIX `-P` 格式前五列定长，第六列到行尾
+     * 整体都是挂载点。
+     */
+    internal fun parseDf(output: String): DfRow? {
+        val line = output.lineSequence()
+            .map { it.trimEnd() }
+            .dropWhile { it.startsWith("Filesystem") || it.isBlank() }
+            .firstOrNull { it.isNotBlank() }
+            ?: return null
+        val m = DF_LINE.find(line) ?: return null
+        return DfRow(m.groupValues[1], m.groupValues[2].trim())
     }
 
     /** 解析 `diskutil info` 输出；无法判断返回 [DiskMediaKind.UNKNOWN]。 */
@@ -153,14 +176,7 @@ object DiskMedia {
 
     private fun probeLinux(path: Path): DiskMediaKind {
         val df = runCommand(listOf("df", "-P", existingPath(path).toString())) ?: return DiskMediaKind.UNKNOWN
-        val device = df.lineSequence()
-            .drop(1)
-            .map { it.trim() }
-            .firstOrNull { it.isNotEmpty() }
-            ?.split(Regex("""\s+"""))
-            ?.firstOrNull()
-            ?.takeIf { it.startsWith("/dev/") }
-            ?: return DiskMediaKind.UNKNOWN
+        val device = parseDf(df)?.device?.takeIf { it.startsWith("/dev/") } ?: return DiskMediaKind.UNKNOWN
         val rota = runCommand(listOf("lsblk", "-no", "ROTA", device))
             ?.lineSequence()
             ?.map { it.trim() }
@@ -185,19 +201,32 @@ object DiskMedia {
         return generateSequence(abs) { it.parent }.firstOrNull { Files.exists(it) } ?: abs
     }
 
-    /** 运行外部探测命令；超时 3 秒强制结束，失败返回 null。 */
-    private fun runCommand(command: List<String>): String? {
+    /**
+     * 运行外部探测命令；超时 3 秒强制结束，失败返回 null。
+     *
+     * 输出必须在等待进程结束**之前**读完：管道缓冲（通常 64 KiB）写满后子进程会阻塞在 write 上，
+     * 旧实现「先 waitFor 再读」遇到输出较大的命令必然等到超时，再把活着的进程杀掉当成失败。
+     */
+    internal fun runCommand(command: List<String>): String? {
         var process: Process? = null
+        val reader = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "DiskMedia-probe-reader").apply { isDaemon = true }
+        }
         return try {
             process = ProcessBuilder(command).redirectErrorStream(true).start()
-            if (!process.waitFor(3, TimeUnit.SECONDS)) {
-                process.destroyForcibly()
+            val proc = process
+            // 读线程独立于等待：既不会因为管道满而互锁，也能在超时后随进程一起放弃
+            val output = reader.submit<String> { proc.inputStream.bufferedReader().use { it.readText() } }
+            if (!proc.waitFor(3, TimeUnit.SECONDS)) {
+                proc.destroyForcibly()
                 return null
             }
-            process.inputStream.bufferedReader().use { it.readText() }
+            // 进程已退出，剩余输出很快读完；再留 1 秒兜底，防止子进程派生的后代还握着管道写端
+            output.get(1, TimeUnit.SECONDS)
         } catch (_: Exception) {
             null
         } finally {
+            reader.shutdownNow()
             runCatching { process?.takeIf { it.isAlive }?.destroyForcibly() }
         }
     }
@@ -244,15 +273,5 @@ object DiskConnBudget {
         if (want <= 0) return want
         if (softCap <= 0) return want
         return want.coerceAtMost(softCap)
-    }
-
-    /** 按聚合键计数（大小写不敏感），便于纯函数单测。 */
-    fun countByKey(keys: Iterable<String>): Map<String, Int> {
-        val result = HashMap<String, Int>()
-        for (raw in keys) {
-            val key = raw.ifBlank { UNKNOWN_KEY }.uppercase()
-            result[key] = (result[key] ?: 0) + 1
-        }
-        return result
     }
 }

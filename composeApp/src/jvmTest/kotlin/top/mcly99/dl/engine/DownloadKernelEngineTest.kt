@@ -184,6 +184,101 @@ class DownloadKernelEngineTest {
         }
     }
 
+    // ------------------------------------------------------------ M-06：连接预算动态结算
+
+    /**
+     * 先启动的任务必须在同网盘 / 同磁盘的新任务加入后回落，任务结束后其余任务回升。
+     * 以前只在启动那一刻结算：夸克预算 512 下三个任务分别拿到 512 / 256 / 170，合计 938。
+     */
+    @Test
+    fun running_tasks_rebalance_their_connection_limit_when_siblings_start_and_finish() {
+        val engine = DownloadEngine(taskPersistenceEnabled = false)
+        try {
+            engine.maxConcurrentDownloads = 0
+            DiskMedia.forced = DiskMediaKind.SSD
+            engine.speedTier = SpeedTier.OVERLOAD
+            val quark = "https://cdn.example.com/a.bin" to "https://pan.quark.cn/s/demo"
+            fun add(name: String): String = engine.addTask(
+                url = quark.first,
+                savePath = Files.createTempFile("m06", name),
+                threads = 1024,
+                referer = quark.second,
+            )
+
+            val a = add("a")
+            val budgetA = engine.simulateRunningForTest(a, engine.effectiveThreadsFor(engine.getTask(a)!!))
+            assertEquals(512, budgetA.limit.get(), "单独一个任务拿满夸克预算")
+
+            val b = add("b")
+            val budgetB = engine.simulateRunningForTest(b, engine.effectiveThreadsFor(engine.getTask(b)!!))
+            engine.rebalanceConnections("任务启动")
+            assertEquals(256, budgetA.limit.get(), "先启动的任务回落到预算的一半")
+            assertEquals(256, budgetB.limit.get())
+
+            val c = add("c")
+            val budgetC = engine.simulateRunningForTest(c, engine.effectiveThreadsFor(engine.getTask(c)!!))
+            engine.rebalanceConnections("任务启动")
+            assertEquals(170, budgetA.limit.get())
+            assertEquals(170, budgetB.limit.get())
+            assertEquals(170, budgetC.limit.get())
+            val total = budgetA.limit.get() + budgetB.limit.get() + budgetC.limit.get()
+            assertTrue(total <= PanConnBudget.DEFAULT_QUARK, "三个任务合计 $total 不应超过预算 512")
+
+            // 一个任务结束：其余两个回升
+            engine.finishSimulatedForTest(a)
+            engine.rebalanceConnections("任务结束")
+            assertEquals(256, budgetB.limit.get(), "任务结束后其余任务回升")
+            assertEquals(256, budgetC.limit.get())
+
+            // 预算下调同样即时生效
+            engine.setPanConnectionBudget(PanConnBudget.QUARK, 128)
+            assertEquals(64, budgetB.limit.get())
+            assertEquals(64, budgetC.limit.get())
+        } finally {
+            DiskMedia.forced = null
+            DiskMedia.clearCache()
+            engine.shutdown()
+        }
+    }
+
+    @Test
+    fun running_tasks_on_a_mechanical_disk_rebalance_against_the_shared_soft_cap() {
+        val engine = DownloadEngine(taskPersistenceEnabled = false)
+        try {
+            engine.maxConcurrentDownloads = 0
+            DiskMedia.forced = DiskMediaKind.HDD
+            engine.hddMaxConcurrency = 32
+            engine.speedTier = SpeedTier.OVERLOAD
+            fun add(name: String): String = engine.addTask(
+                url = "https://cdn.example.com/$name.bin",
+                savePath = Files.createTempFile("m06hdd", name),
+                threads = 1024,
+            )
+            val a = add("a")
+            val b = add("b")
+            val budgetA = engine.simulateRunningForTest(a, 32)
+            engine.simulateRunningForTest(b, 32)
+            engine.rebalanceConnections("任务启动")
+            val twoTasks = DiskConnBudget.softCap(32, 2)
+            assertEquals(twoTasks, budgetA.limit.get())
+
+            val c = add("c")
+            val budgetC = engine.simulateRunningForTest(c, 32)
+            engine.rebalanceConnections("任务启动")
+            val threeTasks = DiskConnBudget.softCap(32, 3)
+            assertEquals(threeTasks, budgetA.limit.get())
+            assertEquals(threeTasks, budgetC.limit.get())
+
+            engine.finishSimulatedForTest(a)
+            engine.rebalanceConnections("任务结束")
+            assertEquals(twoTasks, budgetC.limit.get(), "任务结束后回升")
+        } finally {
+            DiskMedia.forced = null
+            DiskMedia.clearCache()
+            engine.shutdown()
+        }
+    }
+
     // ------------------------------------------------------------ 并发夹取
 
     @Test

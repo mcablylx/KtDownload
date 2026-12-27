@@ -695,6 +695,16 @@ private fun TransferRow(
                     )
                 }
             }
+            // M-03 / L-07 同类问题：失败原因与「跳过了 N 个文件」以前完全没有展示入口
+            if (!transfer.errorMessage.isNullOrBlank()) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    transfer.errorMessage,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (transfer.status == TransferStatus.FAILED) FlowDownColors.Destructive else FlowDownColors.MutedForeground,
+                    maxLines = 2,
+                )
+            }
             Spacer(Modifier.height(4.dp))
             Row {
                 Text(

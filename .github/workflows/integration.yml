@@ -1,0 +1,165 @@
+name: integration
+
+# 集成冒烟（L-12）：CDP 深度抓取、真实 ffmpeg 转封装这些依赖本机环境的用例被拆出了 jvmTest，
+# CI 之前只跑纯 JVM 单测，全绿不代表这些链路可用。本流程手动触发，在托管 runner 上把它们真的跑起来。
+#
+# 与 jvmTest 的区别：这里要求「被启用的用例必须真正执行」，不允许被 Assume 静默跳过 ——
+# 跳过会让 job 失败并说明缺什么，避免再把「0 失败」误读成「链路已覆盖」。
+#
+# 触发：Actions → integration → Run workflow。
+#   - cdp（默认开）：需要 runner 自带 Chrome/Chromium。
+#   - ffmpeg（默认开）：由本流程安装 ffmpeg；用例需要 lavfi 与 mpeg4 编码器。
+#   - gui（默认关）：libvlc 起播与 JCEF 内嵌浏览器需要已登录的图形会话，
+#     GitHub 托管 runner 没有这样的环境，默认会跳过；在自托管带桌面的机器上可打开。
+
+on:
+  workflow_dispatch:
+    inputs:
+      cdp:
+        description: "运行 CDP 深度抓取冒烟（需要 Chrome/Chromium）"
+        type: boolean
+        default: true
+      ffmpeg:
+        description: "运行真实 ffmpeg 转封装冒烟（会安装 ffmpeg）"
+        type: boolean
+        default: true
+      gui:
+        description: "运行 libvlc 与 JCEF 冒烟（需要已登录的图形会话，托管 runner 不满足）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: integration-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  integration:
+    name: integrationTest (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # ubuntu-latest 自带 Chrome；macos-15-intel 与发版打包机一致
+        os: [ ubuntu-latest, macos-15-intel ]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+
+    env:
+      KTDL_RUN_INTEGRATION: "1"
+      KTDL_CDP_SMOKE: ${{ inputs.cdp && '1' || '0' }}
+      KTDL_VLC_SMOKE: ${{ inputs.gui && '1' || '0' }}
+      MCLY_JCEF_SMOKE: ${{ inputs.gui && '1' || '0' }}
+      RUN_FFMPEG_SMOKE: ${{ inputs.ffmpeg && '1' || '0' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+
+      - name: Install ffmpeg
+        if: inputs.ffmpeg
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            brew install ffmpeg
+          else
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
+          ffmpeg -version | head -n 1
+
+      - name: Show Chrome availability
+        if: inputs.cdp
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            ls -d "/Applications/Google Chrome.app" || true
+          else
+            command -v google-chrome || command -v chromium || command -v chromium-browser || true
+          fi
+
+      # 与 ci.yml 相同：configuration cache 有序列化问题，必须带 --no-configuration-cache
+      - name: Run integration smoke tests
+        shell: bash
+        run: ./gradlew :composeApp:integrationTest --no-configuration-cache --no-daemon --console=plain
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: integrationtest-report-${{ matrix.os }}
+          path: |
+            composeApp/build/reports/tests/integrationTest
+            composeApp/build/test-results/integrationTest
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # 核心门禁：被启用的链路如果有任何用例被跳过，job 直接失败。
+      # 用例在环境不满足时用 Assume 跳过（不产生假失败），所以这里的「跳过」= 「链路没被真正验证」。
+      - name: Assert enabled suites actually ran
+        if: always()
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob, os, re, sys, xml.etree.ElementTree as ET
+
+          enabled = []
+          if os.environ.get("KTDL_CDP_SMOKE") == "1":
+              enabled.append(("CDP 深度抓取", re.compile(r"BrowserCaptureSmokeTest")))
+          if os.environ.get("RUN_FFMPEG_SMOKE") == "1":
+              enabled.append(("真实 ffmpeg 转封装", re.compile(r"FfmpegMuxerTest\.real_ffmpeg")))
+          if os.environ.get("KTDL_VLC_SMOKE") == "1":
+              enabled.append(("libvlc 起播", re.compile(r"VlcPlaybackSmokeTest")))
+          if os.environ.get("MCLY_JCEF_SMOKE") == "1":
+              enabled.append(("JCEF 内嵌浏览器", re.compile(r"JcefHolderTest\.starts_the_embedded_browser")))
+
+          ran, skipped, failed = [], [], []
+          for f in sorted(glob.glob("composeApp/build/test-results/integrationTest/TEST-*.xml")):
+              try:
+                  root = ET.parse(f).getroot()
+              except Exception:
+                  continue
+              for case in root.iter("testcase"):
+                  name = f"{case.get('classname', '')}.{case.get('name', '')}"
+                  entry = (name, (case.find("skipped").get("message") if case.find("skipped") is not None else "")[:160])
+                  if case.find("failure") is not None or case.find("error") is not None:
+                      failed.append(name)
+                  elif case.find("skipped") is not None:
+                      skipped.append(entry)
+                  else:
+                      ran.append(name)
+
+          lines = ["## integrationTest 结果", "",
+                   f"- 实际执行：{len(ran)}，跳过：{len(skipped)}，失败：{len(failed)}", ""]
+          problems = []
+          for label, pattern in enabled:
+              hit = [n for n in ran if pattern.search(n)]
+              miss = [e for e in skipped if pattern.search(e[0])]
+              if hit:
+                  lines.append(f"- ✅ {label}：执行 {len(hit)} 例")
+              else:
+                  lines.append(f"- ❌ {label}：没有真正执行")
+                  for name, why in miss:
+                      lines.append(f"  - 跳过 `{name}`：{why}")
+                  problems.append(label)
+          if failed:
+              lines += ["", "### 失败用例", ""] + [f"- `{n}`" for n in failed]
+          text = "\n".join(lines) + "\n"
+          print(text)
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as fh:
+                  fh.write(text)
+          if failed or problems:
+              sys.exit(1)
+          PY

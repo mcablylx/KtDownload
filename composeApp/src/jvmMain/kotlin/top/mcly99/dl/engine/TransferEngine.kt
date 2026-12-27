@@ -54,6 +54,25 @@ enum class SendOutcome {
 
     /** 连接失败 / IO 错误等 */
     FAILED,
+
+    /** 预检发现要发送的文件超过单文件上限（2 GB），没有发出任何数据（M-03） */
+    FILE_TOO_LARGE,
+
+    /** 预检后没有可发送的文件（文件名不被支持等），没有发出任何数据（M-03） */
+    NOTHING_TO_SEND,
+}
+
+/** 发送预检中跳过文件的原因 */
+enum class SkipReason { TOO_LARGE, UNSAFE_NAME }
+
+/** 发送预检中被跳过的文件 */
+data class SkippedFile(val file: File, val remotePath: String, val reason: SkipReason)
+
+/** 发送预检结果：可发送的文件 + 被跳过的文件 */
+data class SendPreflight(val files: List<OutgoingFile>, val skipped: List<SkippedFile>) {
+    fun describeSkipped(): String = skipped.joinToString("; ") {
+        "${it.remotePath.take(80)}=${it.reason}"
+    }
 }
 
 /**
@@ -733,6 +752,7 @@ class TransferEngine(
             // 一条连接内的累计字节与文件数：防止「大量小文件」绕开单文件上限
             var connectionBytes = 0L
             var fileCount = 0
+            var skippedOnConnection = 0
 
             while (currentCoroutineContext().isActive) {
                 val fileInfo = pendingHeader ?: readHeaderLine(bufferedInput) ?: break
@@ -749,25 +769,34 @@ class TransferEngine(
                 val parts = fileInfo.split("|")
                 val rawName = parts.getOrNull(1) ?: ""
                 val fileSize = parts.getOrNull(2)?.toLongOrNull() ?: -1L
-                if (fileSize < 0 || fileSize > AppConstants.MAX_TRANSFER_FILE_BYTES ||
-                    connectionBytes + fileSize > AppConstants.MAX_TRANSFER_REQUEST_BYTES
-                ) {
-                    AppLogger.warn(
-                        "TransferEngine",
-                        "拒绝接收：文件大小无效或超出上限（声明 $fileSize，累计 $connectionBytes）",
-                    )
+                // 声明长度无法解析：没法知道要读多少字节才能对齐到下一个文件头，只能断开
+                if (fileSize < 0 || fileSize > AppConstants.MAX_TRANSFER_REQUEST_BYTES) {
+                    AppLogger.warn("TransferEngine", "拒绝接收：文件大小无效（声明 $fileSize）")
                     return
                 }
-                connectionBytes += fileSize
 
                 // 安全：逐段校验相对路径，防止 ../ 目录穿越、保留设备名与非法字符
                 val segments = sanitizeRelativePath(rawName)
-                if (segments == null) {
-                    AppLogger.warn("TransferEngine", "拒绝接收：非法文件路径 '${rawName.take(64)}'")
-                    return
-                }
 
-                val outputFile = resolveReceiveTarget(dir, segments, folderNames)
+                // M-03：单个文件超限或文件名不合法时只跳过这一个文件，不再断开整条连接。
+                // 发送端紧跟着文件头就会把数据发过来，这里必须把声明长度的字节读掉丢进内存缓冲，
+                // 流才能对齐到下一个 FILE| 头；否则同批后面的文件都会丢（旧版表现为 Broken pipe）。
+                val skipReason = when {
+                    fileSize > AppConstants.MAX_TRANSFER_FILE_BYTES -> "单文件超过上限"
+                    connectionBytes + fileSize > AppConstants.MAX_TRANSFER_REQUEST_BYTES -> "累计超过单连接上限"
+                    segments == null -> "非法文件路径 '${rawName.take(64)}'"
+                    else -> null
+                }
+                if (skipReason != null) {
+                    AppLogger.warn("TransferEngine", "跳过一个无法接收的文件（$skipReason，${fileSize} 字节），继续接收后续文件")
+                    discardPayload(bufferedInput, fileSize, buffer)
+                    connectionBytes += fileSize
+                    skippedOnConnection++
+                    continue
+                }
+                connectionBytes += fileSize
+
+                val outputFile = resolveReceiveTarget(dir, segments!!, folderNames)
                 // P1-09：以接收目录真实路径为根做 confined 校验，并拒绝中间路径的符号链接
                 if (!isWithinReceiveRoot(dir, outputFile)) {
                     AppLogger.warn("TransferEngine", "拒绝接收：目标路径越出接收目录")
@@ -777,10 +806,25 @@ class TransferEngine(
                     return
                 }
 
+                // L-01：空间不够时不写盘，直接断开。协议没有逐文件应答，继续接收只会把
+                // 几百 MB 白白传过来再报写入失败；断开连接让发送端尽早停下。
+                if (!hasFreeSpace(dir, fileSize)) {
+                    AppLogger.warn(
+                        "TransferEngine",
+                        "接收目录空间不足，无法接收 ${outputFile.name}（需要 $fileSize 字节，" +
+                            "可用 ${dir.usableSpace} 字节）",
+                    )
+                    runCatching { outputFile.delete() }
+                    return
+                }
+
                 receivePayload(bufferedInput, outputFile, fileSize, buffer)
 
                 AppLogger.info("TransferEngine", "文件接收完成: ${outputFile.relativeTo(dir).path} ($fileSize bytes)")
                 onFileReceived(outputFile, remoteIp)
+            }
+            if (skippedOnConnection > 0) {
+                AppLogger.warn("TransferEngine", "本次连接共跳过 $skippedOnConnection 个无法接收的文件")
             }
 
             bufferedInput.close()
@@ -789,6 +833,24 @@ class TransferEngine(
         } finally {
             closeQuietly(socket, "TransferEngine")
         }
+    }
+
+    /** 读取并丢弃恰好 [bytes] 个字节的文件内容（不写盘）；连接提前关闭时抛 [EOFException] */
+    internal fun discardPayload(input: InputStream, bytes: Long, buffer: ByteArray) {
+        var remaining = bytes
+        while (remaining > 0) {
+            val n = input.read(buffer, 0, minOf(buffer.size.toLong(), remaining).toInt())
+            if (n == -1) throw EOFException("连接提前关闭，待跳过的文件不完整")
+            remaining -= n
+        }
+    }
+
+    /** 接收前检查剩余空间；查不到剩余空间时不拦截，交给写入时的错误处理 */
+    private fun hasFreeSpace(dir: File, needed: Long): Boolean {
+        val usable = runCatching { dir.usableSpace }.getOrDefault(-1L)
+        if (usable <= 0L) return true
+        // 留 1% 余量，避免把卷写满
+        return usable - needed > usable / 100
     }
 
     /**
@@ -1031,8 +1093,17 @@ class TransferEngine(
      * 递归收集文件夹下的所有普通文件（不跟随符号链接目录，避免环）。
      * remotePath 以所选文件夹名开头，接收端据此还原目录结构。
      */
-    fun collectFolderFiles(folder: File): List<OutgoingFile> {
-        if (!folder.isDirectory) return emptyList()
+    fun collectFolderFiles(folder: File): List<OutgoingFile> = scanFolder(folder).files
+
+    /**
+     * 收集文件夹下可发送的文件，并列出被跳过的文件（M-03）。
+     *
+     * 发送端与接收端的规则保持一致：单个文件不超过 [AppConstants.MAX_TRANSFER_FILE_BYTES]，
+     * 相对路径的每一段都能通过 [sanitizeRelativePath]（接收端只接受安全的文件名与不超过 64 层的路径）。
+     * 不一致的文件如果照发，接收端只能拒收；现在改为发送前就跳过，并告知界面。
+     */
+    fun scanFolder(folder: File): SendPreflight {
+        if (!folder.isDirectory) return SendPreflight(emptyList(), emptyList())
         val root = folder.toPath()
         val entries = Files.walk(root).use { paths ->
             paths.filter { Files.isRegularFile(it) }
@@ -1041,13 +1112,30 @@ class TransferEngine(
                 .asSequence()
                 .toList()
         }
-        // 协议头用 | 和换行分隔，含这些字符的路径无法安全表达（Windows 本就不允许）；
-        // Unix 上极少见，跳过并记录，避免接收端解析错位
-        val safe = entries.filter { e -> e.remotePath.none { it == '|' || it == '\n' || it == '\r' } }
-        if (safe.size != entries.size) {
-            AppLogger.warn("TransferEngine", "跳过 ${entries.size - safe.size} 个文件名含协议保留字符的文件")
+        val result = preflight(entries)
+        if (result.skipped.isNotEmpty()) {
+            AppLogger.warn("TransferEngine", "跳过 ${result.skipped.size} 个无法发送的文件: ${result.describeSkipped()}")
         }
-        return safe
+        return result
+    }
+
+    /**
+     * 发送预检（M-03）：逐个检查文件大小与文件名，把接收端一定会拒收的文件挑出来。
+     *
+     * @return 可发送的文件与被跳过的文件（含原因）
+     */
+    internal fun preflight(files: List<OutgoingFile>): SendPreflight {
+        val sendable = mutableListOf<OutgoingFile>()
+        val skipped = mutableListOf<SkippedFile>()
+        for (entry in files) {
+            val reason = when {
+                entry.file.length() > AppConstants.MAX_TRANSFER_FILE_BYTES -> SkipReason.TOO_LARGE
+                sanitizeRelativePath(entry.remotePath) == null -> SkipReason.UNSAFE_NAME
+                else -> null
+            }
+            if (reason == null) sendable += entry else skipped += SkippedFile(entry.file, entry.remotePath, reason)
+        }
+        return SendPreflight(sendable, skipped)
     }
 
     /**
@@ -1127,18 +1215,40 @@ class TransferEngine(
      * 带配对码的多文件发送，返回详细结果。
      *
      * @param pairingCode 用户在界面上输入的对方配对码；对端不要求配对时传 null 即可
+     * @param onSkipped 预检时被跳过的文件（超过 2 GB 或文件名接收端不支持）。这些文件不会被发送，
+     *   其余文件照常发送；全部被跳过时不发起连接，直接返回 [SendOutcome.FILE_TOO_LARGE] /
+     *   [SendOutcome.NOTHING_TO_SEND]
      */
     suspend fun sendFilesDetailed(
         files: List<OutgoingFile>,
         targetDevice: NetworkDevice,
         taskId: String = java.util.UUID.randomUUID().toString(),
         pairingCode: String? = null,
-        onProgress: (Float, Long, Long) -> Unit
+        onProgress: (Float, Long, Long) -> Unit,
+        onSkipped: (List<SkippedFile>) -> Unit = {},
     ): SendOutcome {
+        // M-03：发送前逐个预检。以前一个超限或文件名不合法的文件会让接收端断开整条连接，
+        // 同批后面的文件全部丢失，界面只显示「失败」、日志里是 Broken pipe。
+        val preflight = preflight(files)
+        if (preflight.skipped.isNotEmpty()) {
+            AppLogger.warn(
+                "TransferEngine",
+                "预检跳过 ${preflight.skipped.size} 个文件: ${preflight.describeSkipped()}",
+            )
+            onSkipped(preflight.skipped)
+        }
+        if (preflight.files.isEmpty()) {
+            return if (preflight.skipped.all { it.reason == SkipReason.TOO_LARGE }) {
+                SendOutcome.FILE_TOO_LARGE
+            } else {
+                SendOutcome.NOTHING_TO_SEND
+            }
+        }
+        val sendable = preflight.files
         var socket: Socket? = null
         var isCancelled = false
-        val totalSize = files.sumOf { it.file.length() }
-        val batches = splitFilesForTransfer(files)
+        val totalSize = sendable.sumOf { it.file.length() }
+        val batches = splitFilesForTransfer(sendable)
         val buffer = ByteArray(AppConstants.TRANSFER_BUFFER_SIZE)
         // 一次文件夹发送共用一个 sessionId：多批文件落回同一个顶层文件夹
         val sessionId = java.util.UUID.randomUUID().toString()
@@ -1148,7 +1258,7 @@ class TransferEngine(
 
         AppLogger.info(
             "TransferEngine",
-            "开始发送: ${files.size} 个文件, 共 $totalSize bytes，分 ${batches.size} 批",
+            "开始发送: ${sendable.size} 个文件, 共 $totalSize bytes，分 ${batches.size} 批",
         )
 
         return try {
@@ -1220,7 +1330,7 @@ class TransferEngine(
                 }
 
                 if (isCancelled) {
-                    AppLogger.debug("TransferEngine", "传输已取消: ${files.size} 个文件")
+                    AppLogger.debug("TransferEngine", "传输已取消: ${sendable.size} 个文件")
                     closeQuietly(s, "TransferEngine")
                     activeSockets.remove(taskId)
                     return SendOutcome.CANCELLED
@@ -1238,7 +1348,7 @@ class TransferEngine(
             }
 
             onProgress(1f, 0L, totalBytes)
-            AppLogger.info("TransferEngine", "发送完成: ${files.size} 个文件 ($totalBytes bytes)")
+            AppLogger.info("TransferEngine", "发送完成: ${sendable.size} 个文件 ($totalBytes bytes)")
             SendOutcome.SENT
 
         } catch (e: java.nio.channels.ClosedByInterruptException) {

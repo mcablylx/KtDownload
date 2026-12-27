@@ -93,6 +93,7 @@ import top.mcly99.dl.model.UiTask
 import top.mcly99.dl.model.ViewType
 import top.mcly99.dl.theme.FlowDownColors
 import top.mcly99.dl.theme.FlowDownTheme
+import top.mcly99.dl.theme.downloadKernelStrings
 import top.mcly99.dl.theme.LocalTaskActionStrings
 import top.mcly99.dl.theme.Strings
 import top.mcly99.dl.utils.estimateTimeRemaining
@@ -227,6 +228,20 @@ private fun TaskCard(
                         Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = tint, modifier = Modifier.size(16.dp))
                         Text(task.error, style = MaterialTheme.typography.bodySmall, color = tint, modifier = Modifier.padding(start = 4.dp))
                     }
+                }
+                // L-07：失败任务在等待自动重试时明确告诉用户「不用管」，否则会以为要手动点重试
+                if (task.autoRetryPending) {
+                    val minutes = (top.mcly99.dl.engine.AutoRetryPolicy.DELAY_SECONDS + 59) / 60
+                    Text(
+                        downloadKernelStrings(s.language).autoRetryPendingHint(
+                            minutes,
+                            task.autoRetryRounds + 1,
+                            top.mcly99.dl.engine.AutoRetryPolicy.MAX_ROUNDS,
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = FlowDownColors.MutedForeground,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
                 }
                 Spacer(Modifier.height(8.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {

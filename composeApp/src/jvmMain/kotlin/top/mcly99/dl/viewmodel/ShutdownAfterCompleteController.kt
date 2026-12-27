@@ -49,13 +49,22 @@ class ShutdownAfterCompleteController(
         if (!value) reset()
     }
 
-    /** 任务列表每次变化（含进度刷新）都会调进来；重复调用不会重启倒计时 */
-    fun onTasksChanged(tasks: List<DownloadTask>) {
+    /**
+     * 任务列表每次变化（含进度刷新）都会调进来；重复调用不会重启倒计时。
+     *
+     * @param isWaitingForAutoRetry 判断某个任务是否处于「失败后等待自动重试」。这类任务状态是
+     *   FAILED，但引擎会在 3 分钟后自动重来，必须算作仍在进行；否则同时开启「完成后关机」
+     *   与「失败自动重试」时，一次网络抖动就会在重试之前把机器关掉（M-01）。
+     */
+    fun onTasksChanged(
+        tasks: List<DownloadTask>,
+        isWaitingForAutoRetry: (DownloadTask) -> Boolean = { false },
+    ) {
         if (!enabled) {
             reset()
             return
         }
-        val hasActive = tasks.any { it.status in ACTIVE_STATUSES }
+        val hasActive = tasks.any { it.status in ACTIVE_STATUSES || isWaitingForAutoRetry(it) }
         if (hasActive) {
             // 用户又加了任务 / 重试了失败任务：撤销倒计时，重新武装
             stopCountdown()

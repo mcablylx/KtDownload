@@ -204,6 +204,17 @@ object AppConstants {
 
     /** 启动后延迟多久做后台更新检查：避开启动高峰，窗口已可见再检查 */
     const val UPDATE_CHECK_STARTUP_DELAY_MS = 5_000L
+
+    /**
+     * 静默检查失败后的退避重试间隔（M-05）。
+     *
+     * 开机后立即启动应用时网络常常还没就绪，第一次检查会失败；按 30 秒 → 2 分钟 → 10 分钟重试，
+     * 之后保持 10 分钟一次，直到成功。
+     */
+    val UPDATE_CHECK_RETRY_DELAYS_MS = longArrayOf(30_000L, 120_000L, 600_000L)
+
+    /** 应用长时间运行时的定期检查间隔（6 小时） */
+    const val UPDATE_CHECK_INTERVAL_MS = 6L * 60 * 60 * 1000
     const val TRANSFER_REFRESH_INTERVAL_MS = 1_000L
     const val PORT_INPUT_REVERT_MS = 3_000L
     const val COPY_FEEDBACK_MS = 1_500L

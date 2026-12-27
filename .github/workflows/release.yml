@@ -111,18 +111,62 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          # 只收集官方分发的格式：Windows exe/msi、macOS dmg/pkg。
+          # 只收集官方分发的格式：Windows exe/msi、macOS dmg。
+          # macOS 不收集 .pkg（L-03）：官方分发与在线更新只用 dmg；pkg 只是 jpackage 的
+          # 顺带产物，此前会被一并塞进 Release，多占约 300 MB。
           # Linux 的 TargetFormat.Deb 保留在构建脚本里（自编译能力，见 README 文末
           # 「关于 Linux 版本」），但本项目不提供 Linux 安装包 —— 不收集、不上传。
           # 目录不存在说明该平台没产出可分发安装包，给警告即可，不让 job 红。
           if [ -d composeApp/build/compose/binaries/main-release ]; then
             find composeApp/build/compose/binaries/main-release -type f \
-              \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' -o -name '*.pkg' \) \
+              \( -name '*.exe' -o -name '*.msi' -o -name '*.dmg' \) \
               -exec cp -n {} dist/ \;
           else
             echo "::warning::composeApp/build/compose/binaries/main-release 不存在，本平台无可分发安装包"
           fi
           ls -lh dist
+
+      - name: Verify macOS app architecture is x86_64 (Intel)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          # L-03：只检查「dmg 存在」挡不住架构错误。runner 或打包 JDK 一旦换成 arm64，
+          # 产出的 dmg 在 Intel Mac 上根本打不开。这里挂载 dmg，逐个核对启动器、
+          # 内置运行时和自带原生库都是 x86_64（universal 亦可）。
+          set -euo pipefail
+          DMG="$(find composeApp/build/compose/binaries/main-release -name '*.dmg' -print -quit)"
+          if [ -z "${DMG}" ]; then
+            echo "::error::没有找到 dmg，无法校验架构"
+            exit 1
+          fi
+          MOUNT="$(mktemp -d)"
+          # 保证异常退出时也会卸载，避免把挂载点留给后续步骤
+          trap 'hdiutil detach "${MOUNT}" -quiet -force >/dev/null 2>&1 || true' EXIT
+          hdiutil attach "${DMG}" -nobrowse -readonly -quiet -mountpoint "${MOUNT}"
+          APP="$(find "${MOUNT}" -maxdepth 1 -name '*.app' -print -quit)"
+          if [ -z "${APP}" ]; then
+            echo "::error::dmg 内没有 .app"
+            exit 1
+          fi
+          check_arch() {
+            local file="$1"
+            local archs
+            archs="$(lipo -archs "${file}")"
+            case "${archs}" in
+              *x86_64*) echo "OK   ${file#${MOUNT}/} -> ${archs}" ;;
+              *) echo "::error::不是 x86_64 架构: ${file#${MOUNT}/} -> ${archs}"; exit 1 ;;
+            esac
+          }
+          LAUNCHER="${APP}/Contents/MacOS/$(basename "${APP}" .app)"
+          check_arch "${LAUNCHER}"
+          check_arch "${APP}/Contents/runtime/Contents/Home/lib/libjli.dylib"
+          # 应用自带的原生库（JCEF、libvlc 等）也必须能在 Intel 上加载
+          while IFS= read -r -d '' lib; do
+            check_arch "${lib}"
+          done < <(find "${APP}" -type f \( -name '*.dylib' -o -name '*.jnilib' \) -not -path '*/runtime/*' -print0)
+          hdiutil detach "${MOUNT}" -quiet
+          trap - EXIT
+          echo "已确认 macOS 主程序为 x86_64（Intel）架构"
 
       - name: Upload installers
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
